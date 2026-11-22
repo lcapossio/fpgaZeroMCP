@@ -420,11 +420,17 @@ def test_run_tree_returns_output() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-def test_terminate_tree_kills_descendant_that_ignores_sigterm(scratch_dir) -> None:
+def test_terminate_tree_kills_descendant_that_ignores_sigterm(
+    monkeypatch, scratch_dir
+) -> None:
     import time
 
+    from fpgazero_mcp.tools import proctree
     from fpgazero_mcp.tools.proctree import group_popen_kwargs, terminate_tree
 
+    # The grace period must end before the grandchild's 3 s sleep does, or it
+    # finishes (and writes the marker) while still legitimately in its grace.
+    monkeypatch.setattr(proctree, "_GRACE_S", 0.5)
     marker = scratch_dir / "marker"
     prelude = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)"
     proc = subprocess.Popen(
@@ -514,8 +520,10 @@ class TestFormalFixes:
         formal_verify(project_dir=str(proj), include_dirs=["inc"])
         read_line = next(x for x in cap["sby"].splitlines() if x.startswith("read "))
         flags = [t[2:] for t in read_line.split() if t.startswith("-I")]
-        assert Path(flags[0]) == (proj / "inc").resolve()  # relative to project
-        assert Path(proj).resolve() in {Path(f) for f in flags}  # header's dir
+        # abspath, not resolve(): the code doesn't expand symlinks (macOS
+        # /var -> /private/var) or Windows short names (RUNNER~1).
+        assert Path(flags[0]) == Path(os.path.abspath(proj / "inc"))  # vs project
+        assert Path(os.path.abspath(proj)) in {Path(f) for f in flags}  # header dir
         assert all(Path(f).is_absolute() for f in flags)
 
 
