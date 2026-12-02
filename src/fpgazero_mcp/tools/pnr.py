@@ -160,7 +160,7 @@ def place_and_route(
     target_mhz: clock target to judge timing against. Defaults to the board
                 preset's clock when a board is given.
     allow_timing_fail: pass --timing-allow-fail to nextpnr, so a design that
-                routes but misses timing still returns a bitstream and an
+                routes but misses timing still returns routed output and an
                 achieved fmax instead of failing the run. Off by default so
                 a plain call still treats missed timing as a failure.
     reuse_netlist: skip synthesis and reuse the netlist.json already present in
@@ -173,9 +173,9 @@ def place_and_route(
 
     constraints: optional PCF/LPF/PDC/CST text. If omitted and project_dir is
                  used, auto-detects constraint files from the project directory.
-    return_bitstream_b64: also include the bitstream as base64 in the response.
-                 By default only bitstream_path (a file on disk, ready for
-                 program_fpga) is returned to keep the response small.
+    return_bitstream_b64: also include the routed output as base64 in the response.
+                 By default only bitstream_path (a file on disk) is returned.
+                 Open targets set requires_packing before programming.
     progress: optional callback (fraction 0..1, message) invoked at phase
               boundaries; exceptions from it are swallowed.
     """
@@ -574,7 +574,7 @@ def place_and_route(
                 result["timing"]["meets_target"] = fmax >= effective_target
 
         # "routed" is deliberately distinct from "success": with
-        # allow_timing_fail a design can route and produce a bitstream while
+        # allow_timing_fail a design can produce routed output while
         # still missing its clock target, and a sweep needs to tell those apart.
         result["routed"] = pnr_ok and os.path.exists(out_file)
 
@@ -585,9 +585,8 @@ def place_and_route(
         if nextpnr_args:
             result["nextpnr_args"] = nextpnr_args
 
-        # Persist the bitstream and return its path (feeds straight into
-        # program_fpga's bitstream_path). Base64 only on request — it is
-        # large and rarely useful inline.
+        # Keep the existing bitstream fields for the routed nextpnr output.
+        # The caller must pack it before sending it to a hardware programmer.
         if pnr_ok and os.path.exists(out_file):
             if use_persistent:
                 bitstream_path = out_file
@@ -599,6 +598,7 @@ def place_and_route(
                 shutil.copyfile(out_file, bitstream_path)
             result["bitstream_path"] = bitstream_path
             result["bitstream_ext"] = OUTPUT_EXT[target]
+            result["requires_packing"] = True
             if return_bitstream_b64:
                 with open(out_file, "rb") as bf:
                     result["bitstream_b64"] = base64.b64encode(bf.read()).decode(

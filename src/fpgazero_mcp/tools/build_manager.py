@@ -14,9 +14,11 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from stat import S_ISREG
+from typing import TYPE_CHECKING, ClassVar
 from uuid import uuid4
 
 from fpgazero_mcp.paths import data_root
@@ -37,6 +39,9 @@ class BuildRecord:
     end_time: float | None = None
     returncode: int | None = None
     _process: subprocess.Popen | None = field(default=None, repr=False)
+    _cancel_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
 
     @property
     def elapsed_s(self) -> float:
@@ -317,6 +322,10 @@ _terminate_tree = terminate_tree
 class BuildManager:
     """Manages background builds with log capture and status queries."""
 
+    # Cleanup can be requested independently of any one manager instance.
+    _log_lock = threading.Lock()
+    _active_logs: ClassVar[set[Path]] = set()
+
     def __init__(self) -> None:
         self._builds: dict[str, BuildRecord] = {}
         self._lock = threading.Lock()
@@ -337,8 +346,7 @@ class BuildManager:
             return {"success": False, "error": err, "error_code": "path_security"}
 
         build_id = uuid4().hex[:8]
-        log_dir = data_root() / "builds"
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_dir = (data_root() / "builds").resolve()
         log_path = log_dir / f"{build_id}.log"
 
         cwd = work_dir or os.getcwd()
@@ -356,26 +364,41 @@ class BuildManager:
         # just the immediate child.
         popen_kwargs = group_popen_kwargs()
 
-        try:
-            log_file = open(log_path, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                run_cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                cwd=cwd,
-                env=proc_env,
-                **popen_kwargs,
-            )
-        except FileNotFoundError:
-            log_file.close()
-            return {
-                "success": False,
-                "error": f"Command not found: {cmd[0]}",
-                "error_code": "tool_not_found",
-            }
-        except Exception as e:
-            log_file.close()
-            return {"success": False, "error": str(e), "error_code": "internal_error"}
+        with self._log_lock:
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_file = log_path.open("w", encoding="utf-8")
+            except OSError as exc:
+                return {
+                    "success": False,
+                    "error": f"Could not open build log '{log_path}': {exc}",
+                    "error_code": "internal_error",
+                }
+
+            try:
+                with log_file:
+                    proc = subprocess.Popen(
+                        run_cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        cwd=cwd,
+                        env=proc_env,
+                        **popen_kwargs,
+                    )
+            except FileNotFoundError:
+                return {
+                    "success": False,
+                    "error": f"Command not found: {cmd[0]}",
+                    "error_code": "tool_not_found",
+                }
+            except (OSError, ValueError) as exc:
+                return {
+                    "success": False,
+                    "error": str(exc),
+                    "error_code": "internal_error",
+                }
+            self._active_logs.add(log_path)
 
         record = BuildRecord(
             build_id=build_id,
@@ -390,9 +413,11 @@ class BuildManager:
         # Monitor thread — waits for process exit and records result
         def _monitor() -> None:
             proc.wait()
-            log_file.close()
-            record.returncode = proc.returncode
-            record.end_time = time.time()
+            with record._cancel_lock, self._log_lock:
+                if record.returncode is None:
+                    record.end_time = time.time()
+                    record.returncode = proc.returncode
+                self._active_logs.discard(log_path)
 
         t = threading.Thread(target=_monitor, daemon=True)
         t.start()
@@ -437,21 +462,22 @@ class BuildManager:
                 "error": f"Unknown build_id: '{build_id}'",
                 "error_code": "build_not_found",
             }
-        if record.status != "running":
-            return {
-                "error": f"Build '{build_id}' is not running (status: {record.status}).",
-                "error_code": "invalid_input",
-            }
+        with record._cancel_lock:
+            if record.status != "running":
+                return {
+                    "error": f"Build '{build_id}' is not running (status: {record.status}).",
+                    "error_code": "invalid_input",
+                }
 
-        proc = record._process
-        if proc is None:
-            return {
-                "error": f"Build '{build_id}' has no associated process.",
-                "error_code": "internal_error",
-            }
-        _terminate_tree(proc)
-        record.returncode = proc.returncode
-        record.end_time = time.time()
+            proc = record._process
+            if proc is None:
+                return {
+                    "error": f"Build '{build_id}' has no associated process.",
+                    "error_code": "internal_error",
+                }
+            _terminate_tree(proc)
+            record.end_time = time.time()
+            record.returncode = proc.returncode
 
         return {
             "success": True,
@@ -475,68 +501,64 @@ class BuildManager:
         For each artifact directory (builds/, bitstreams/ under the data
         root): removes files older than max_age_days, then trims by size
         (oldest first) until total size is under max_total_mb.
+        Logs for builds running in this server process are skipped.
         """
-        deleted = 0
-        freed = 0
-        for subdir, pattern in (("builds", "*.log"), ("bitstreams", "*")):
-            d, f = BuildManager._cleanup_dir(
-                data_root() / subdir, pattern, max_age_days, max_total_mb
+        root = data_root().resolve()
+        with BuildManager._log_lock:
+            log_count, log_bytes = BuildManager._cleanup_dir(
+                (root / "builds").resolve(),
+                "*.log",
+                max_age_days,
+                max_total_mb,
+                BuildManager._active_logs,
             )
-            deleted += d
-            freed += f
+        bit_count, bit_bytes = BuildManager._cleanup_dir(
+            root / "bitstreams", "*", max_age_days, max_total_mb
+        )
 
         return {
-            "deleted": deleted,
-            "freed_kb": round(freed / 1024, 1),
+            "deleted": log_count + bit_count,
+            "freed_kb": round((log_bytes + bit_bytes) / 1024, 1),
         }
 
     @staticmethod
     def _cleanup_dir(
-        target_dir: Path, pattern: str, max_age_days: int, max_total_mb: int
+        target_dir: Path,
+        pattern: str,
+        max_age_days: int,
+        max_total_mb: int,
+        protected: AbstractSet[Path] = frozenset(),
     ) -> tuple[int, int]:
         """Apply the age/size cleanup policy to one directory. Returns (deleted, freed_bytes)."""
         if not target_dir.exists():
             return 0, 0
 
-        import time as _time
+        entries = []
+        for path in target_dir.glob(pattern):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            if S_ISREG(stat.st_mode):
+                entries.append((path, stat))
+        entries.sort(key=lambda entry: entry[1].st_mtime)
 
-        cutoff = _time.time() - max_age_days * 86400
-        entries = sorted(
-            (p for p in target_dir.glob(pattern) if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
-        )
-
+        cutoff = time.time() - max_age_days * 86400
+        total = sum(stat.st_size for _, stat in entries)
+        max_bytes = max_total_mb * 1024 * 1024
         deleted = 0
         freed = 0
-
-        # Phase 1: delete old files
-        for entry in entries:
-            try:
-                st = entry.stat()
-                if st.st_mtime < cutoff:
-                    freed += st.st_size
-                    entry.unlink()
-                    deleted += 1
-            except OSError:
-                continue
-
-        # Phase 2: trim by total size
-        remaining = sorted(
-            (p for p in target_dir.glob(pattern) if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
-        )
-        total = sum(p.stat().st_size for p in remaining)
-        max_bytes = max_total_mb * 1024 * 1024
-        for entry in remaining:
-            if total <= max_bytes:
+        for path, stat in entries:
+            if stat.st_mtime >= cutoff and total <= max_bytes:
                 break
+            if path in protected:
+                continue
             try:
-                sz = entry.stat().st_size
-                entry.unlink()
-                total -= sz
-                freed += sz
-                deleted += 1
+                path.unlink()
             except OSError:
                 continue
+            total -= stat.st_size
+            freed += stat.st_size
+            deleted += 1
 
         return deleted, freed

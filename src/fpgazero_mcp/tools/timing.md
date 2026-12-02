@@ -78,8 +78,8 @@ This is why `success` and `closed` are separate:
   and does not stop the sweep.
 
 A design that routes at 46 MHz against a 48 MHz target is `success: True,
-closed: False`. Its bitstream is still returned, because it can be programmed
-and measured.
+closed: False`. The response still includes its output artifact. When
+`requires_packing` is `true`, pack it before programming the device.
 
 Every attempt writes the same output file in the shared `work_dir`, so the
 sweep copies the bitstream of the best attempt so far to `best.<ext>` there as
@@ -130,7 +130,8 @@ happened.
   ],
   "best_attempt": 2,
   "best": {...},
-  "bitstream_path": ".../bitstreams/....bin",
+  "bitstream_path": ".../best.asc",
+  "requires_packing": true,
   "work_dir": "~/.fpgazero_mcp/work/timing/<hex>",
   "summary": "Did not close 48.0 MHz in 4 attempt(s); best was 46.0 MHz "
              "(range 44.12-46.0 MHz). Try more seeds, pipeline the critical "

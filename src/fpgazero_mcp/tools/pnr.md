@@ -97,11 +97,14 @@ If found, it's used automatically. The `constraints` field in the response repor
 
 ## Bitstream Output
 
-On successful PnR, the response includes:
-- `bitstream_b64`: base64-encoded bitstream (`.asc`, `.config`, `.fasm`, or PnR JSON)
-- `bitstream_ext`: file extension (e.g. `.asc`)
+Successful PnR returns `bitstream_path`, the file's `bitstream_ext`, and
+`bitstream_b64` if `return_bitstream_b64` was enabled.
 
-Pass `bitstream_b64` to `program_fpga` to flash the design.
+With nextpnr, `requires_packing` is `true`. Pack the routed `.asc`, `.config`,
+`.fasm`, or PnR JSON with the target's packer before passing the packed file
+to `program_fpga`. For iCE40, run `icepack` on the `.asc` file to produce a
+`.bin`. Vivado produces a programming `.bit` file and sets `requires_packing`
+to `false`.
 
 ## Response
 
@@ -125,6 +128,7 @@ Pass `bitstream_b64` to `program_fpga` to flash the design.
   "utilization": { "luts_used": 42, "luts_total": 5280 },
   "bitstream_b64": "...",
   "bitstream_ext": ".asc",
+  "requires_packing": true,
   "work_dir": "/path/to/persistent/dir",
   "synth_log": "...",
   "pnr_stdout": "...",

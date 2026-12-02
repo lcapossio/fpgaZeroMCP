@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import base64
-import os
+import re
 import subprocess
 import tempfile
+from pathlib import Path
 
 from fpgazero_mcp.tools.errors import err, TOOL_NOT_FOUND, TIMEOUT, INVALID_INPUT
 
@@ -19,6 +20,11 @@ _DEFAULT_PROGRAMMER = {
     "gowin": "openFPGALoader",
     "xilinx": "openFPGALoader",
 }
+
+_ROUTED_EXTENSIONS = {".asc", ".config", ".fasm", ".json"}
+_BINARY_TARGETS = {"ice40", "ecp5", "nexus"}
+_ASCII_TEXT = re.compile(rb"[\t\r\n\x20-\x7e]+")
+_PACKING_REQUIRED = "Pack the routed nextpnr output into a programming bitstream first."
 
 
 def program_fpga(
@@ -32,6 +38,7 @@ def program_fpga(
     """Flash a bitstream to an FPGA.
 
     Provide either bitstream_b64 (base64-encoded) or bitstream_path (file on disk).
+    Routed nextpnr output must be packed before programming.
     programmer: "iceprog", "openFPGALoader", or auto-detect from target.
     board: openFPGALoader board flag (e.g. "ulx3s", "tangnano9k") — optional.
     """
@@ -45,20 +52,35 @@ def program_fpga(
     prog = programmer or _DEFAULT_PROGRAMMER.get(target, "openFPGALoader")
 
     # Write base64 to a temp file if needed
-    tmp_file = None
+    tmp_file: str | None = None
     try:
         if bitstream_b64:
             try:
-                data = base64.b64decode(bitstream_b64)
-            except Exception:
+                data = base64.b64decode("".join(bitstream_b64.split()), validate=True)
+            except ValueError:
                 return err(INVALID_INPUT, "Invalid base64 in bitstream_b64.")
-            tmp_file = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
-            tmp_file.write(data)
-            tmp_file.close()
-            file_path = tmp_file.name
+            if not data:
+                return err(INVALID_INPUT, "The programming bitstream is empty.")
+            # Base64 omits the extension. The open targets that use binary
+            # bitstreams emit plain text from nextpnr; Gowin emits JSON and
+            # its packed .fs is also text, so only reject JSON for Gowin.
+            prefix = data[:4096].lstrip()
+            if prefix.startswith((b"{", b".comment", b".device")) or (
+                (target in _BINARY_TARGETS or prog == "iceprog")
+                and _ASCII_TEXT.fullmatch(prefix)
+            ):
+                return err(INVALID_INPUT, _PACKING_REQUIRED)
+            suffix = ".fs" if target == "gowin" else ".bin"
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as stream:
+                tmp_file = stream.name
+                stream.write(data)
+            file_path = tmp_file
         else:
-            if not os.path.exists(bitstream_path):
+            path = Path(bitstream_path)
+            if not path.is_file():
                 return err(INVALID_INPUT, f"Bitstream file not found: {bitstream_path}")
+            if path.suffix.lower() in _ROUTED_EXTENSIONS:
+                return err(INVALID_INPUT, _PACKING_REQUIRED)
             file_path = bitstream_path
 
         cmd = _build_program_cmd(prog, file_path, board)
@@ -83,8 +105,8 @@ def program_fpga(
             "stderr": result.stderr,
         }
     finally:
-        if tmp_file and os.path.exists(tmp_file.name):
-            os.unlink(tmp_file.name)
+        if tmp_file:
+            Path(tmp_file).unlink(missing_ok=True)
 
 
 def _build_program_cmd(programmer: str, file_path: str, board: str) -> list[str]:

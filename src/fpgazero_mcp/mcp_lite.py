@@ -32,8 +32,10 @@ import contextvars
 import json
 import logging
 import sys
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -383,15 +385,26 @@ class Server:
         loop = asyncio.get_running_loop()
         self._loop = loop
 
-        # asyncio doesn't wrap stdin/stdout as streams on Windows cleanly.
-        # Use run_in_executor with blocking readline — simpler and portable.
-        def _read_line() -> str:
-            return sys.stdin.readline()
+        # Read bytes so redirected stdin uses UTF-8 on Windows too. A text
+        # stream may be substituted for stdin by callers embedding the server.
+        stdin = getattr(sys.stdin, "buffer", sys.stdin)
+        # Keep reading even when long-running tools fill asyncio's default pool.
+        reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcp-stdin")
+        try:
+            await self._read_messages(loop, reader, stdin.readline)
+        finally:
+            reader.shutdown(wait=False, cancel_futures=True)
 
+    async def _read_messages(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        reader: ThreadPoolExecutor,
+        readline: Callable[[], str | bytes],
+    ) -> None:
         pending: set[asyncio.Task] = set()
 
         while True:
-            line = await loop.run_in_executor(None, _read_line)
+            line = await loop.run_in_executor(reader, readline)
             if not line:
                 # EOF — client disconnected
                 break
@@ -399,8 +412,10 @@ class Server:
             if not line:
                 continue
             try:
-                message = json.loads(line)
-            except json.JSONDecodeError as exc:
+                message = json.loads(
+                    line.decode("utf-8") if isinstance(line, bytes) else line
+                )
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                 logger.warning("Malformed JSON from client: %s", exc)
                 self._send(self._make_error(None, -32700, f"Parse error: {exc}"))
                 continue

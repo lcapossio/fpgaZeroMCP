@@ -160,7 +160,7 @@ def close_timing(
     Returns a dict where "success" means at least one attempt routed, and
     "closed" means the target was met (None when no target was known). An
     attempt that routes but misses timing is a result, not a failure: its
-    bitstream is still returned so the design can be programmed and measured.
+    output is still returned. Open targets require packing before programming.
     """
     report = make_reporter(progress)
 
@@ -362,7 +362,13 @@ def close_timing(
             out["margin_mhz"] = round(achieved - effective_target, 2)
 
     # Carry the usable outputs of the winning attempt.
-    for key in ("bitstream_path", "bitstream_ext", "constraints", "utilization"):
+    for key in (
+        "bitstream_path",
+        "bitstream_ext",
+        "requires_packing",
+        "constraints",
+        "utilization",
+    ):
         if best_result.get(key) is not None:
             out[key] = best_result[key]
     if return_bitstream_b64 and best_result.get("bitstream_path"):

@@ -8,8 +8,10 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from fpgazero_mcp.tools.progress import make_reporter
 from fpgazero_mcp.paths import data_root
+from fpgazero_mcp.tools import proctree
+from fpgazero_mcp.tools.errors import LITEX_FAILED, err
+from fpgazero_mcp.tools.progress import make_reporter
 from fpgazero_mcp.tools.workspace import temporary_workspace
 
 _BOARD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
@@ -36,16 +38,19 @@ def _run_litex(
     report = make_reporter(progress)
     try:
         report(0.1, f"running litex target {board}")
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, errors="replace", timeout=timeout
-        )
+        result = proctree.run_tree(cmd, timeout=timeout)
         report(1.0, "litex run complete")
-        return {
-            "success": result.returncode == 0,
+        details = {
             "cmd": cmd,
+            "returncode": result.returncode,
             "stdout": result.stdout,
             "stderr": result.stderr,
         }
+        if result.returncode != 0:
+            return err(
+                LITEX_FAILED, f"LiteX exited with code {result.returncode}.", **details
+            )
+        return {"success": True, **details}
     except FileNotFoundError:
         return {
             "success": False,

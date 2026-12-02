@@ -218,15 +218,15 @@ async def handle_list_tools() -> list[Tool]:
         Tool(
             name="place_and_route",
             description=(
-                "Full RTL-to-bitstream flow in one step. Open targets (ice40/ecp5/"
+                "Run RTL synthesis, placement, and routing. Open targets (ice40/ecp5/"
                 "nexus/gowin) use Yosys + nextpnr; target=xilinx uses Vivado batch mode "
                 "with auto-generated TCL (synth_design, place, route, write_bitstream). "
                 "Provide source as: code (single string), files (dict of filename→source), "
                 "or project_dir (path to HDL files on disk). "
                 "If backend=litex, runs LiteX build and ignores HDL inputs. "
                 "Returns max frequency, slack, resource utilization, and "
-                "bitstream_path — a file on disk ready for program_fpga. "
-                "Set return_bitstream_b64=true to also get the bitstream inline.\n"
+                "bitstream_path. When requires_packing is true, pack that output before programming. "
+                "Set return_bitstream_b64=true to also get the output inline.\n"
                 "Common device/package values:\n"
                 "  ice40:  device=hx1k|hx8k|up5k|lp1k  package=tq144|qn84|sg48|cm81\n"
                 "  ecp5:   device=25k|45k|85k            package=CABGA256|CABGA381\n"
@@ -339,7 +339,7 @@ async def handle_list_tools() -> list[Tool]:
                         "type": "boolean",
                         "default": False,
                         "description": (
-                            "Let nextpnr return a bitstream and an achieved fmax "
+                            "Let nextpnr return routed output and an achieved fmax "
                             "even when the clock constraint is missed, instead of "
                             "failing the run."
                         ),
@@ -394,7 +394,7 @@ async def handle_list_tools() -> list[Tool]:
                         "type": "boolean",
                         "default": False,
                         "description": (
-                            "Include the bitstream as base64 in the response. "
+                            "Include the output as base64 in the response. "
                             "Default: only bitstream_path (file on disk) is returned."
                         ),
                     },
@@ -411,7 +411,7 @@ async def handle_list_tools() -> list[Tool]:
                 "Vivado strategy directives. Use this instead of calling "
                 "place_and_route in a loop when a design misses timing. "
                 "'closed' says whether the target was met; a design that routes but "
-                "misses timing still returns its best bitstream."
+                "misses timing still returns its best output. Pack open-target output before programming."
             ),
             inputSchema={
                 "type": "object",
@@ -530,7 +530,7 @@ async def handle_list_tools() -> list[Tool]:
                     "return_bitstream_b64": {
                         "type": "boolean",
                         "default": False,
-                        "description": "Also include the winning bitstream as base64",
+                        "description": "Also include the winning output as base64",
                     },
                 },
                 "required": ["top_module"],
@@ -1043,7 +1043,7 @@ async def handle_list_tools() -> list[Tool]:
             description=(
                 "Flash a bitstream to an FPGA board using iceprog (ice40) or "
                 "openFPGALoader (ecp5/gowin/nexus/xilinx). "
-                "Provide bitstream as base64 (from place_and_route output) or a file path on disk."
+                "Provide a packed programming bitstream as base64 or a file path on disk."
             ),
             inputSchema={
                 "type": "object",
@@ -1055,7 +1055,7 @@ async def handle_list_tools() -> list[Tool]:
                     },
                     "bitstream_b64": {
                         "type": "string",
-                        "description": "Base64-encoded bitstream (from place_and_route bitstream_b64 field)",
+                        "description": "Base64-encoded, packed programming bitstream",
                     },
                     "bitstream_path": {
                         "type": "string",
@@ -1309,21 +1309,25 @@ async def handle_call_tool(name: str, arguments: dict) -> CallToolResult:
                     progress=_tool_progress,
                 )
             case "start_build":
-                result = _builds().start(
+                result = await asyncio.to_thread(
+                    _builds().start,
                     cmd=arguments["cmd"],
                     label=arguments.get("label", ""),
                     work_dir=arguments.get("work_dir"),
                 )
             case "build_status":
-                result = _builds().status(
+                result = await asyncio.to_thread(
+                    _builds().status,
                     build_id=arguments["build_id"],
                     tail_lines=arguments.get("tail_lines", 30),
                     parse=arguments.get("parse", True),
                 )
             case "list_builds":
-                result = _builds().list_builds()
+                result = await asyncio.to_thread(_builds().list_builds)
             case "cancel_build":
-                result = _builds().cancel(build_id=arguments["build_id"])
+                result = await asyncio.to_thread(
+                    _builds().cancel, build_id=arguments["build_id"]
+                )
             case "check_tools":
                 from fpgazero_mcp.tools.healthcheck import check_tools
 
@@ -1333,7 +1337,8 @@ async def handle_call_tool(name: str, arguments: dict) -> CallToolResult:
             case "cleanup_build_logs":
                 from fpgazero_mcp.tools.build_manager import BuildManager
 
-                result = BuildManager.cleanup_logs(
+                result = await asyncio.to_thread(
+                    BuildManager.cleanup_logs,
                     max_age_days=arguments.get("max_age_days", 7),
                     max_total_mb=arguments.get("max_total_mb", 500),
                 )

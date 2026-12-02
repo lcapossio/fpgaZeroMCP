@@ -24,6 +24,7 @@ SYNTHESIS_FAILED = "synthesis_failed"
 PNR_FAILED = "pnr_failed"
 TIMING_FAILURE = "timing_failure"
 RESOURCE_OVERFLOW = "resource_overflow"
+LITEX_FAILED = "litex_failed"
 
 # Simulation
 SIM_FAILED = "sim_failed"

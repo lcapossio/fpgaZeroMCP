@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -24,7 +25,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -51,6 +54,140 @@ Command: route_design
 INFO: [Route 35-57] Estimated Timing Summary | WNS=1.250  | TNS=0.000  |
 route_design completed successfully
 """
+
+
+def test_vivado_relative_paths_resolve_from_child_cwd(monkeypatch, scratch_dir) -> None:
+    from fpgazero_mcp.tools import vivado
+
+    monkeypatch.chdir(scratch_dir)
+    project = scratch_dir / "project"
+    project.mkdir()
+    source = project / "top.v"
+    source.write_text("module top; endmodule\n", encoding="utf-8")
+    xdc = project / "clock.xdc"
+    xdc.write_text("create_clock -period 10 [get_ports clk]\n", encoding="utf-8")
+    monkeypatch.setattr(vivado.shutil, "which", lambda _cmd: "vivado")
+
+    def run(cmd, *, cwd, timeout):
+        work = Path(cwd)
+        script = (work / cmd[-1]).read_text(encoding="utf-8")
+        assert f"read_verilog {vivado._tcl_path(str(source))}" in script
+        assert f"read_xdc {vivado._tcl_path(str(xdc))}" in script
+        bitstream = scratch_dir / "build" / "out.bit"
+        assert f"write_bitstream -force {vivado._tcl_path(str(bitstream))}" in script
+        bitstream.write_bytes(b"bit")
+        return _completed(cmd, stdout=ROUTED_LOG)
+
+    monkeypatch.setattr(vivado.proctree, "run_tree", run)
+    result = vivado.vivado_place_and_route(
+        top_module="top",
+        part="xc7a35tcpg236-1",
+        project_dir="project",
+        work_dir="build",
+    )
+    assert result["success"], result
+    assert result["requires_packing"] is False
+
+
+def test_start_build_reports_an_unwritable_log_directory(
+    monkeypatch, scratch_dir
+) -> None:
+    from fpgazero_mcp.tools import build_manager
+
+    monkeypatch.setenv("FPGAZERO_DATA_DIR", str(scratch_dir))
+    monkeypatch.setattr(
+        build_manager, "_resolve_executable", lambda cmd, _path: (cmd, None)
+    )
+    (scratch_dir / "builds").touch()
+    result = build_manager.BuildManager().start(["yosys", "-V"])
+    assert result["success"] is False
+    assert "Could not open build log" in result["error"]
+
+
+def test_cleanup_keeps_active_build_logs_and_start_does_not_inherit_stdin(
+    monkeypatch, scratch_dir
+) -> None:
+    from fpgazero_mcp.tools import build_manager
+
+    monkeypatch.setenv("FPGAZERO_DATA_DIR", str(scratch_dir))
+    monkeypatch.setattr(
+        build_manager, "_resolve_executable", lambda cmd, _path: (cmd, None)
+    )
+    finished = threading.Event()
+    proc = Mock(returncode=0)
+    proc.wait.side_effect = lambda: finished.wait(timeout=5)
+
+    def popen(_cmd, *, stdin, stdout, **_kwargs):
+        assert stdin == subprocess.DEVNULL
+        stdout.write("a" * 1024)
+        return proc
+
+    monkeypatch.setattr(build_manager.subprocess, "Popen", popen)
+    try:
+        result = build_manager.BuildManager().start(["yosys", "-V"])
+        assert result["success"], result
+        active = Path(result["log_path"])
+        os.utime(active, (1, 1))
+        old = active.with_name("old.log")
+        old.write_bytes(b"b" * 1024)
+        os.utime(old, (1, 1))
+        cleaned = build_manager.BuildManager.cleanup_logs(
+            max_age_days=1, max_total_mb=0
+        )
+        assert cleaned == {"deleted": 1, "freed_kb": 1.0}
+        assert active.exists() and not old.exists()
+    finally:
+        finished.set()
+
+
+@pytest.mark.parametrize(
+    ("target", "name", "contents"),
+    [
+        ("ice40", "out.asc", b".comment nextpnr\n.device 1k\n"),
+        ("ecp5", "out.config", b".device LFE5U-25F\n.tile R1C1\n"),
+        ("nexus", "out.fasm", b"R1C1.PLC.INIT = 16'b1111000011110000\n"),
+        ("gowin", "out_pnr.json", b'{"modules":{"top":{}}}\n'),
+    ],
+)
+def test_program_fpga_rejects_unpacked_output(
+    monkeypatch, scratch_dir, target, name, contents
+) -> None:
+    from fpgazero_mcp.tools.program import program_fpga
+
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    path = scratch_dir / name
+    path.write_bytes(contents)
+    for kwargs in (
+        {"bitstream_path": str(path)},
+        {"bitstream_b64": base64.b64encode(contents).decode("ascii")},
+    ):
+        result = program_fpga(target=target, **kwargs)
+        assert result["error_code"] == "invalid_input"
+        assert "Pack the routed nextpnr output" in result["error"]
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("target", "suffix", "contents"),
+    [("ice40", ".bin", b"\xff\x00\x7e\xaa"), ("gowin", ".fs", b"// Gowin\n010101\n")],
+)
+def test_program_fpga_passes_packed_base64_to_programmer(
+    monkeypatch, target, suffix, contents
+) -> None:
+    from fpgazero_mcp.tools.program import program_fpga
+
+    def run(cmd, **_kwargs):
+        path = Path(cmd[-1])
+        assert path.suffix == suffix
+        assert path.read_bytes() == contents
+        return _completed(cmd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = program_fpga(
+        target=target, bitstream_b64=base64.b64encode(contents).decode("ascii")
+    )
+    assert result["success"]
 
 
 def _fake_vivado(monkeypatch, stdout: str, returncode: int = 0, write_bit=True):
@@ -133,7 +270,7 @@ def test_close_timing_returns_the_best_attempts_bitstream(
         calls.append(1)
         n = len(calls)
         # Like the real backend: every attempt writes the same file.
-        out_file = Path(kwargs["work_dir"]) / "out.bin"
+        out_file = Path(kwargs["work_dir"]) / "out.asc"
         out_file.write_text(f"attempt{n}", encoding="utf-8")
         return {
             "success": True,
@@ -141,7 +278,8 @@ def test_close_timing_returns_the_best_attempts_bitstream(
             "timing": {"max_freq_mhz": fmax_by_attempt[n - 1]},
             "utilization": {},
             "bitstream_path": str(out_file),
-            "bitstream_ext": ".bin",
+            "bitstream_ext": ".asc",
+            "requires_packing": True,
         }
 
     monkeypatch.setattr("fpgazero_mcp.tools.pnr.place_and_route", fake_pnr)
@@ -156,6 +294,7 @@ def test_close_timing_returns_the_best_attempts_bitstream(
         work_dir=str(scratch_dir),
     )
     assert out["best_attempt"] == 2
+    assert out["requires_packing"] is True
     assert Path(out["bitstream_path"]).read_text(encoding="utf-8") == "attempt2"
 
 

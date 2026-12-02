@@ -300,6 +300,10 @@ def vivado_place_and_route(
             "error_code": "tool_not_found",
         }
 
+    # Vivado runs with cwd set to the work directory. Anchor project inputs
+    # and generated paths to the server's cwd before launching the child.
+    if project_dir:
+        project_dir = os.path.abspath(project_dir)
     use_persistent = bool(work_dir)
     if use_persistent:
         assert work_dir is not None
@@ -309,6 +313,7 @@ def vivado_place_and_route(
         os.makedirs(work_dir, exist_ok=True)
 
     def _run_in(tmpdir: str) -> dict:
+        tmpdir = os.path.abspath(tmpdir)
         src_paths, err = resolve_sources(code, files, project_dir, language, tmpdir)
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}
@@ -442,6 +447,7 @@ def vivado_place_and_route(
                 shutil.copyfile(bit_file, bitstream_path)
             result["bitstream_path"] = bitstream_path
             result["bitstream_ext"] = ".bit"
+            result["requires_packing"] = False
             if return_bitstream_b64:
                 with open(bit_file, "rb") as bf:
                     result["bitstream_b64"] = base64.b64encode(bf.read()).decode(

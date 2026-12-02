@@ -178,10 +178,10 @@ find it, use the module form instead: `"command": "python", "args": ["-m", "fpga
 |---|---|
 | `simulate` | Compile and run testbenches — iverilog (V/SV) or GHDL (VHDL). Accepts `code`, `files`, or `project_dir`. Returns verdict + VCD summary |
 | `synthesize` | Yosys synthesis with resource stats. Accepts `code`, `files`, or `project_dir`. Verilog, SV, VHDL |
-| `place_and_route` | Full RTL-to-bitstream: Yosys + nextpnr (open targets) or Vivado batch (`target="xilinx"`). Board presets, constraint auto-detection, bitstream written to disk (`bitstream_path`) |
-| `program_fpga` | Flash a bitstream via `iceprog` or `openFPGALoader` |
+| `place_and_route` | Yosys + nextpnr for open targets or Vivado batch (`target="xilinx"`). Includes board presets, constraint auto-detection, and an output file (`bitstream_path`). Open-target outputs set `requires_packing` |
+| `program_fpga` | Flash a packed programming bitstream via `iceprog` or `openFPGALoader` |
 | `list_boards` | Enumerate built-in board presets (target/device/package/clock) |
-| `close_timing` | Sweep place-and-route until a clock target is met: varies nextpnr placer seeds (one synthesis, reused) or Vivado strategy directives. Reports every attempt, says whether timing `closed`, and returns the best attempt's bitstream |
+| `close_timing` | Sweep nextpnr placer seeds or Vivado strategy directives. Reports every attempt, says whether timing `closed`, and returns the best attempt's output and `requires_packing` flag |
 
 ### Verification
 

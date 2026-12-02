@@ -435,7 +435,7 @@ class TestLintProjectMocked:
 
 class TestLitexMocked:
     def test_litex_build_runs(self, monkeypatch) -> None:
-        from fpgazero_mcp.tools.litex import litex_build
+        from fpgazero_mcp.tools import litex
 
         captured: list[list[str]] = []
 
@@ -443,8 +443,8 @@ class TestLitexMocked:
             captured.append(cmd)
             return _FakeProc(returncode=0, stdout="build ok")
 
-        monkeypatch.setattr(subprocess, "run", fake_run)
-        r = litex_build(board="arty")
+        monkeypatch.setattr(litex.proctree, "run_tree", fake_run)
+        r = litex.litex_build(board="arty")
         assert r["success"] is True
         # --build should be appended
         assert "--build" in captured[0]
@@ -453,7 +453,7 @@ class TestLitexMocked:
         assert "output_dir" in r
 
     def test_litex_build_respects_existing_build_arg(self, monkeypatch) -> None:
-        from fpgazero_mcp.tools.litex import litex_build
+        from fpgazero_mcp.tools import litex
 
         captured: list[list[str]] = []
 
@@ -461,13 +461,13 @@ class TestLitexMocked:
             captured.append(cmd)
             return _FakeProc(returncode=0)
 
-        monkeypatch.setattr(subprocess, "run", fake_run)
-        litex_build(board="arty", args=["--build", "--cpu-type=vexriscv"])
+        monkeypatch.setattr(litex.proctree, "run_tree", fake_run)
+        litex.litex_build(board="arty", args=["--build", "--cpu-type=vexriscv"])
         # --build should only appear once (the user-provided one)
         assert captured[0].count("--build") == 1
 
     def test_litex_soc_strips_build(self, monkeypatch) -> None:
-        from fpgazero_mcp.tools.litex import litex_soc
+        from fpgazero_mcp.tools import litex
 
         captured: list[list[str]] = []
 
@@ -475,14 +475,14 @@ class TestLitexMocked:
             captured.append(cmd)
             return _FakeProc(returncode=0)
 
-        monkeypatch.setattr(subprocess, "run", fake_run)
-        litex_soc(board="arty", args=["--build"])
+        monkeypatch.setattr(litex.proctree, "run_tree", fake_run)
+        litex.litex_soc(board="arty", args=["--build"])
         # --build must be stripped, --no-compile added
         assert "--build" not in captured[0]
         assert "--no-compile" in captured[0]
 
     def test_litex_flow_passthrough(self, monkeypatch) -> None:
-        from fpgazero_mcp.tools.litex import litex_flow
+        from fpgazero_mcp.tools import litex
 
         captured: list[list[str]] = []
 
@@ -490,43 +490,60 @@ class TestLitexMocked:
             captured.append(cmd)
             return _FakeProc(returncode=0)
 
-        monkeypatch.setattr(subprocess, "run", fake_run)
-        litex_flow(board="arty", args=["--foo", "--bar=1"])
+        monkeypatch.setattr(litex.proctree, "run_tree", fake_run)
+        litex.litex_flow(board="arty", args=["--foo", "--bar=1"])
         assert "--foo" in captured[0]
         assert "--bar=1" in captured[0]
 
     def test_litex_not_found(self, monkeypatch) -> None:
-        from fpgazero_mcp.tools.litex import litex_build
+        from fpgazero_mcp.tools import litex
 
-        _stub_run_raises(monkeypatch, FileNotFoundError())
-        r = litex_build(board="arty")
+        def missing(*_args, **_kwargs):
+            raise FileNotFoundError()
+
+        monkeypatch.setattr(litex.proctree, "run_tree", missing)
+        r = litex.litex_build(board="arty")
         assert r["success"] is False
         assert "not found" in r["error"]
 
     def test_litex_timeout(self, monkeypatch) -> None:
-        from fpgazero_mcp.tools.litex import litex_flow
+        from fpgazero_mcp.tools import litex
 
-        _stub_run_raises(
-            monkeypatch, subprocess.TimeoutExpired(cmd="litex", timeout=600)
-        )
-        r = litex_flow(board="arty", timeout=600)
+        def expired(cmd, *, timeout):
+            assert timeout == 600
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        monkeypatch.setattr(litex.proctree, "run_tree", expired)
+        r = litex.litex_flow(board="arty", timeout=600)
         assert r["success"] is False
         assert "timed out" in r["error"]
 
     def test_litex_build_failure_propagates_returncode(self, monkeypatch) -> None:
-        from fpgazero_mcp.tools.litex import litex_build
+        import asyncio
 
-        _stub_run(monkeypatch, returncode=2, stderr="build failed")
-        r = litex_build(board="arty")
+        from fpgazero_mcp.server import handle_call_tool
+        from fpgazero_mcp.tools import litex
+
+        monkeypatch.setattr(
+            litex.proctree,
+            "run_tree",
+            lambda *_a, **_kw: _FakeProc(2, stderr="build failed"),
+        )
+        response = asyncio.run(handle_call_tool("litex_build", {"board": "arty"}))
+        assert response.isError
+        r = response.structuredContent
+        assert r is not None
         assert r["success"] is False
+        assert r["returncode"] == 2
+        assert r["error_code"] == "litex_failed"
         assert "build failed" in r["stderr"]
 
     def test_litex_custom_output_dir(self, monkeypatch, scratch_dir) -> None:
-        from fpgazero_mcp.tools.litex import litex_build
+        from fpgazero_mcp.tools import litex
 
-        _stub_run(monkeypatch, returncode=0)
+        monkeypatch.setattr(litex.proctree, "run_tree", lambda *_a, **_kw: _FakeProc(0))
         custom = os.path.join(scratch_dir, "mybuild")
-        r = litex_build(board="arty", output_dir=custom)
+        r = litex.litex_build(board="arty", output_dir=custom)
         assert r["output_dir"] == custom
 
 
@@ -702,7 +719,7 @@ class TestPnrMocked:
                 if flag in cmd:
                     out_path = cmd[cmd.index(flag) + 1]
                     with open(out_path, "wb") as f:
-                        f.write(b"\xde\xad\xbe\xef")
+                        f.write(b".comment nextpnr\n.device 1k\n")
                     break
             return _FakeProc(
                 returncode=0,
@@ -729,9 +746,11 @@ class TestPnrMocked:
         assert r["target"] == "ice40"
         assert r["timing"]["max_freq_mhz"] == 142.34
         assert r["utilization"]["luts_used"] == 42
-        # Bitstream persisted to disk; base64 only on request
+        assert r["requires_packing"] is True
         assert "bitstream_b64" not in r
-        assert Path(r["bitstream_path"]).read_bytes() == b"\xde\xad\xbe\xef"
+        assert (
+            Path(r["bitstream_path"]).read_bytes() == b".comment nextpnr\n.device 1k\n"
+        )
 
     def test_pnr_bitstream_b64_opt_in(self, monkeypatch, scratch_dir) -> None:
         import base64
@@ -749,7 +768,7 @@ class TestPnrMocked:
             return_bitstream_b64=True,
         )
         assert r["success"] is True
-        assert base64.b64decode(r["bitstream_b64"]) == b"\xde\xad\xbe\xef"
+        assert base64.b64decode(r["bitstream_b64"]) == b".comment nextpnr\n.device 1k\n"
 
     def test_pnr_board_preset_resolves(self, monkeypatch) -> None:
         from fpgazero_mcp.tools.pnr import place_and_route

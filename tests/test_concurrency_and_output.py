@@ -9,6 +9,8 @@ import io
 import json
 import shutil
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -98,6 +100,75 @@ class TestConcurrentDispatch:
         resp = json.loads(out[0])
         assert resp["error"]["code"] == -32700
         assert resp["id"] is None
+
+    def test_stdio_reads_utf8_and_recovers_from_invalid_bytes(
+        self, monkeypatch
+    ) -> None:
+        from fpgazero_mcp.mcp_lite import Server
+
+        request = json.dumps(
+            {"jsonrpc": "2.0", "id": "設計", "method": "ping"}, ensure_ascii=False
+        )
+        data = b"\xff\n" + request.encode("utf-8") + b"\n"
+        stdout = io.StringIO()
+        with io.TextIOWrapper(io.BytesIO(data), encoding="cp1252") as stdin:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            monkeypatch.setattr(sys, "stdout", stdout)
+            asyncio.run(Server("t").run())
+
+        error, response = map(json.loads, stdout.getvalue().splitlines())
+        assert error["error"]["code"] == -32700
+        assert response == {"jsonrpc": "2.0", "id": "設計", "result": {}}
+
+    def test_build_status_leaves_stdio_responsive_with_a_busy_worker(
+        self, monkeypatch
+    ) -> None:
+        from fpgazero_mcp import server
+        from fpgazero_mcp.mcp_lite import Server
+
+        status_started = threading.Event()
+        ping_sent = threading.Event()
+        replies = []
+
+        def status(**_):
+            status_started.set()
+            return {"ping_handled": ping_sent.wait(timeout=5)}
+
+        class Stdin(io.StringIO):
+            def readline(self, *args):
+                line = super().readline(*args)
+                if '"ping"' in line:
+                    assert status_started.wait(timeout=5)
+                return line
+
+        def send(response):
+            replies.append(response)
+            if response["id"] == 2:
+                ping_sent.set()
+
+        srv = Server("t")
+        srv.call_tool()(server.handle_call_tool)
+        monkeypatch.setattr(server._builds(), "status", status)
+        monkeypatch.setattr(srv, "_send", send)
+        monkeypatch.setattr(
+            sys,
+            "stdin",
+            Stdin(
+                '{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+                '"params":{"name":"build_status","arguments":{"build_id":"test"}}}\n'
+                '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+            ),
+        )
+
+        async def run():
+            asyncio.get_running_loop().set_default_executor(
+                ThreadPoolExecutor(max_workers=1)
+            )
+            await srv.run()
+
+        asyncio.run(run())
+        assert [reply["id"] for reply in replies] == [2, 1]
+        assert replies[1]["result"]["structuredContent"] == {"ping_handled": True}
 
 
 # ---------------------------------------------------------------------------
