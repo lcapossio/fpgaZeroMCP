@@ -14,6 +14,7 @@ from __future__ import annotations
 import glob
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _TOP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
@@ -23,6 +24,13 @@ LANG_EXT = {
     "systemverilog": [".sv"],
     "vhdl": [".vhd", ".vhdl"],
 }
+
+
+@dataclass
+class ResolvedSources:
+    paths: list[str] = field(default_factory=list)
+    include_dirs: list[str] = field(default_factory=list)
+    defines: list[str] = field(default_factory=list)
 
 
 def validate_top_module(name: str) -> str | None:
@@ -111,30 +119,35 @@ def parse_filelist(
     sources: list[str] = []
     incdirs: list[str] = []
     defines: list[str] = []
+    active: list[Path] = []
 
-    with open(filelist_path, "r", encoding="utf-8") as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line or line.startswith("#") or line.startswith("//"):
-                continue
-            if line.startswith("+incdir+"):
-                inc = line[len("+incdir+") :]
-                incdirs.append(str(Path(base_dir, inc).resolve()))
-            elif line.startswith("+define+"):
-                defines.append(line[len("+define+") :])
-            elif line.startswith("-f "):
-                # Nested filelist — resolve recursively
-                nested = str(Path(base_dir, line[3:].strip()).resolve())
-                if os.path.isfile(nested):
-                    nested_srcs, nested_incs, nested_defs = parse_filelist(
-                        nested, os.path.dirname(nested)
-                    )
-                    sources.extend(nested_srcs)
-                    incdirs.extend(nested_incs)
-                    defines.extend(nested_defs)
-            else:
-                sources.append(str(Path(base_dir, line).resolve()))
+    def visit(path: Path, base: Path) -> None:
+        if path in active:
+            chain = " -> ".join(str(entry) for entry in [*active, path])
+            raise ValueError(f"Cyclic filelist reference: {chain}")
+        active.append(path)
+        try:
+            with path.open(encoding="utf-8") as stream:
+                for raw_line in stream:
+                    line = raw_line.strip()
+                    if not line or line.startswith(("#", "//")):
+                        continue
+                    option = line.split(maxsplit=1)
+                    if line.startswith("+incdir+"):
+                        incdirs.append(str((base / line[len("+incdir+") :]).resolve()))
+                    elif line.startswith("+define+"):
+                        defines.append(line[len("+define+") :])
+                    elif option[0] == "-f":
+                        if len(option) != 2:
+                            raise ValueError(f"Missing path after -f in '{path}'")
+                        nested = (base / option[1]).resolve()
+                        visit(nested, nested.parent)
+                    else:
+                        sources.append(str((base / line).resolve()))
+        finally:
+            active.pop()
 
+    visit(Path(filelist_path).resolve(), Path(base_dir))
     return sources, incdirs, defines
 
 
@@ -145,9 +158,20 @@ def resolve_sources(
     language: str = "verilog",
     tmpdir: str = "",
 ) -> tuple[list[str], str | None]:
-    """Resolve HDL source files from one of three input modes.
+    """Return (source paths, error) for callers that only need source files."""
+    resolved, error = resolve_source_inputs(code, files, project_dir, language, tmpdir)
+    return resolved.paths, error
 
-    Returns (list_of_file_paths, error_string_or_None).
+
+def resolve_source_inputs(
+    code: str = "",
+    files: dict[str, str] | None = None,
+    project_dir: str | None = None,
+    language: str = "verilog",
+    tmpdir: str = "",
+) -> tuple[ResolvedSources, str | None]:
+    """Resolve HDL sources and their filelist include directories and defines.
+
     Project paths are absolute. Inline and files inputs are written in tmpdir.
 
     In project_dir mode, if a files.f filelist exists in the project root,
@@ -156,29 +180,37 @@ def resolve_sources(
     """
     modes = sum([bool(code), bool(files), bool(project_dir)])
     if modes == 0:
-        return [], "Provide one of: code, files, or project_dir."
+        return ResolvedSources(), "Provide one of: code, files, or project_dir."
     if modes > 1:
-        return [], "Provide only one of: code, files, or project_dir."
+        return ResolvedSources(), "Provide only one of: code, files, or project_dir."
 
     exts = LANG_EXT.get(language, [".v"])
 
     if project_dir:
         path_err = validate_project_dir(project_dir)
         if path_err:
-            return [], path_err
+            return ResolvedSources(), path_err
         if not os.path.isdir(project_dir):
-            return [], f"project_dir does not exist: '{project_dir}'"
+            return ResolvedSources(), f"project_dir does not exist: '{project_dir}'"
         project_dir = os.path.abspath(project_dir)
         # Check for filelist first (files.f, sources.f)
+        fallback: ResolvedSources | None = None
         for filelist_name in ("files.f", "sources.f"):
             filelist_path = os.path.join(project_dir, filelist_name)
             if os.path.isfile(filelist_path):
-                sources, _incdirs, _defines = parse_filelist(
-                    filelist_path,
-                    project_dir,
-                )
-                if sources:
-                    return sources, None
+                try:
+                    selected = ResolvedSources(
+                        *parse_filelist(filelist_path, project_dir)
+                    )
+                except (OSError, ValueError) as exc:
+                    return (
+                        ResolvedSources(),
+                        f"Could not read filelist '{filelist_path}': {exc}",
+                    )
+                if selected.paths:
+                    return selected, None
+                if fallback is None:
+                    fallback = selected
         # Fallback: glob for HDL files
         found: list[str] = []
         for ext in exts:
@@ -186,8 +218,10 @@ def resolve_sources(
                 glob.glob(os.path.join(project_dir, "**", f"*{ext}"), recursive=True)
             )
         if not found:
-            return [], f"No {language} files found in '{project_dir}'"
-        return sorted(set(found)), None
+            return ResolvedSources(), f"No {language} files found in '{project_dir}'"
+        selected = fallback or ResolvedSources()
+        selected.paths = sorted(set(found))
+        return selected, None
 
     if files:
         written: list[str] = []
@@ -195,7 +229,7 @@ def resolve_sources(
         for fname, src in files.items():
             fname_err = validate_filename(fname)
             if fname_err:
-                return [], fname_err
+                return ResolvedSources(), fname_err
             if not any(
                 fname.lower().endswith(e) for e in (".v", ".sv", ".vhd", ".vhdl")
             ):
@@ -203,19 +237,19 @@ def resolve_sources(
             fpath = os.path.join(tmpdir, fname)
             # Verify resolved path is still inside tmpdir
             if not Path(fpath).resolve().is_relative_to(Path(tmpdir).resolve()):
-                return [], f"Unsafe filename (escapes tmpdir): {fname}"
+                return ResolvedSources(), f"Unsafe filename (escapes tmpdir): {fname}"
             os.makedirs(os.path.dirname(fpath), exist_ok=True)
             with open(fpath, "w", encoding="utf-8") as f:
                 f.write(src)
             written.append(fpath)
-        return written, None
+        return ResolvedSources(written), None
 
     # Single code string
     suffix = exts[0]
     src_path = os.path.join(tmpdir, f"design{suffix}")
     with open(src_path, "w", encoding="utf-8") as f:
         f.write(code)
-    return [src_path], None
+    return ResolvedSources([src_path]), None
 
 
 def yosys_read_cmds(

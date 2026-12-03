@@ -11,8 +11,7 @@ from typing import Callable
 
 from fpgazero_mcp.tools.progress import make_reporter
 from fpgazero_mcp.tools.sources import (
-    parse_filelist,
-    resolve_sources,
+    resolve_source_inputs,
     validate_top_module,
     yosys_read_cmds,
 )
@@ -124,9 +123,10 @@ def synthesize(
         }
 
     with temporary_workspace("synth_") as tmpdir:
-        src_paths, err = resolve_sources(code, files, project_dir, language, tmpdir)
+        sources, err = resolve_source_inputs(code, files, project_dir, language, tmpdir)
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}
+        src_paths = sources.paths
         report(0.1, "sources resolved")
 
         out_json = os.path.join(tmpdir, "synth.json")
@@ -135,20 +135,9 @@ def synthesize(
 
         # Auto-detect include directories and defines from project_dir
         include_dirs: list[str] = []
-        defines: list[str] = []
         if project_dir:
             resolved_proj = str(Path(project_dir).resolve())
-            include_dirs.append(resolved_proj)
-            # Check filelist for +incdir+ and +define+
-            for filelist_name in ("files.f", "sources.f"):
-                filelist_path = os.path.join(project_dir, filelist_name)
-                if os.path.isfile(filelist_path):
-                    _, fl_incdirs, fl_defines = parse_filelist(
-                        filelist_path, project_dir
-                    )
-                    include_dirs.extend(fl_incdirs)
-                    defines.extend(fl_defines)
-                    break
+            include_dirs = [resolved_proj, *sources.include_dirs]
             # Also add subdirectories containing headers
             for root, _dirs, fnames in os.walk(resolved_proj):
                 if any(f.endswith((".vh", ".svh")) for f in fnames):
@@ -157,7 +146,7 @@ def synthesize(
 
         # yosys_read_cmds handles VHDL elaborate in a single ghdl invocation
         read_cmds = yosys_read_cmds(
-            src_paths, language, top_module, include_dirs, defines
+            src_paths, language, top_module, include_dirs, sources.defines
         )
 
         # ghdl-yosys-plugin lowercases VHDL entity names during import

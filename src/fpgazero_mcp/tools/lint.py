@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 
+from fpgazero_mcp.tools.sources import resolve_sources
 from fpgazero_mcp.tools.workspace import temporary_workspace
 
 
@@ -153,19 +154,10 @@ def lint_project(
             "error_code": "invalid_input",
         }
 
-    suffix = _SUFFIX_MAP.get(language, ".v")
-
     with temporary_workspace("lint_proj_") as tmpdir:
-        written: list[str] = []
-        for fname, code in files.items():
-            # Ensure correct extension if not already present
-            if not any(fname.lower().endswith(ext) for ext in _SUFFIX_MAP.values()):
-                fname = fname + suffix
-            fpath = os.path.join(tmpdir, fname)
-            os.makedirs(os.path.dirname(fpath), exist_ok=True)
-            with open(fpath, "w", encoding="utf-8") as f:
-                f.write(code)
-            written.append(fpath)
+        written, error = resolve_sources(files=files, language=language, tmpdir=tmpdir)
+        if error:
+            return {"success": False, "error": error, "error_code": "invalid_input"}
 
         if language == "vhdl":
             cmd = ["ghdl", "-a", "--std=08", "--workdir=" + tmpdir] + written

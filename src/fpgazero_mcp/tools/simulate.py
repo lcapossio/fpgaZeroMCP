@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from fpgazero_mcp.tools.sources import resolve_sources
+from fpgazero_mcp.tools.sources import resolve_source_inputs, resolve_sources
 from fpgazero_mcp.tools.workspace import temporary_workspace
 
 
@@ -60,7 +60,11 @@ def _simulate_verilog(
     """Compile and run a Verilog simulation using Icarus Verilog (iverilog + vvp)."""
     with temporary_workspace("sim_") as tmpdir:
         tmpdir = os.path.abspath(tmpdir)
-        design_paths, err = resolve_sources(code, files, project_dir, language, tmpdir)
+        design_dir = os.path.join(tmpdir, "sources")
+        os.mkdir(design_dir)
+        design, err = resolve_source_inputs(
+            code, files, project_dir, language, design_dir
+        )
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}
 
@@ -72,7 +76,10 @@ def _simulate_verilog(
         cmd = ["iverilog", "-g2012", "-o", out_file]
         if project_dir:
             cmd += ["-I", str(Path(project_dir).resolve())]
-        cmd += [tb_file, *design_paths]
+        for include_dir in design.include_dirs:
+            cmd.extend(["-I", include_dir])
+        cmd.extend(f"-D{define}" for define in design.defines)
+        cmd += [*design.paths, tb_file]
 
         try:
             compile_result = subprocess.run(
@@ -151,7 +158,11 @@ def _simulate_vhdl(
 
     with temporary_workspace("sim_vhdl_") as tmpdir:
         tmpdir = os.path.abspath(tmpdir)
-        design_paths, err = resolve_sources(code, files, project_dir, "vhdl", tmpdir)
+        design_dir = os.path.join(tmpdir, "sources")
+        os.mkdir(design_dir)
+        design_paths, err = resolve_sources(
+            code, files, project_dir, "vhdl", design_dir
+        )
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}
 
@@ -276,6 +287,10 @@ _FAIL_PATTERNS = re.compile(
     r"|UVM_ERROR|UVM_FATAL|\$fatal\b|Error:",
     re.IGNORECASE,
 )
+_UVM_ZERO_SEVERITY = re.compile(
+    r"^[ \t]*UVM_(?:ERROR|FATAL)[ \t]*:[ \t]*0+[ \t]*\r?$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _parse_verdict(stdout: str, stderr: str, returncode: int) -> dict:
@@ -283,7 +298,7 @@ def _parse_verdict(stdout: str, stderr: str, returncode: int) -> dict:
 
     Returns {"verdict": "pass"|"fail"|"inconclusive", "reason": "..."}.
     """
-    combined = stdout + stderr
+    combined = _UVM_ZERO_SEVERITY.sub("", stdout + "\n" + stderr)
 
     fail_match = _FAIL_PATTERNS.search(combined)
     pass_match = _PASS_PATTERNS.search(combined)

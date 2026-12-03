@@ -29,10 +29,16 @@ Compile and run HDL simulations with design + testbench.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `code` | string | *(required)* | HDL design source |
+| `code` | string | `""` | Inline HDL design source |
+| `files` | object | — | Design sources keyed by filename in compile order |
+| `project_dir` | string | — | Directory containing design sources |
 | `testbench` | string | *(required)* | HDL testbench source |
 | `language` | string | `"verilog"` | `verilog`, `systemverilog`, or `vhdl` |
 | `timeout` | integer | `60` | Simulation timeout in seconds (clamped to 1-3600) |
+
+Provide one of `code`, `files`, or `project_dir`. The simulator compiles the
+design sources before the testbench. Project filelists set the source order,
+and Icarus also applies their `+incdir+` and `+define+` directives.
 
 ## Response
 
@@ -67,7 +73,8 @@ The `verdict` field scans simulation output for common pass/fail patterns:
 | `"pass"` | Exit code 0 and output contains: `PASS`, `TEST PASSED`, `SIMULATION PASSED`, `All tests passed`, `UVM_PASS` |
 | `"inconclusive"` | Exit code 0 but no recognized pass/fail pattern |
 
-The `reason` field shows the matched pattern or "non-zero exit code".
+The `reason` field shows the matched pattern or "non-zero exit code". UVM
+summary lines with a zero error or fatal count are ignored.
 
 ## VCD Waveform Output
 

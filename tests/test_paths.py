@@ -77,10 +77,18 @@ class TestWorkspaceRoots:
         project.mkdir()
         source = project / "top.v"
         source.write_text("module top; endmodule\n", encoding="utf-8")
+        (project / "include").mkdir()
+        (project / "manifest").mkdir()
+        (project / "files.f").write_text("-f manifest/sources.f\n", encoding="utf-8")
+        (project / "manifest" / "sources.f").write_text(
+            "+incdir+../include\n+define+FEATURE=1\n../top.v\n", encoding="utf-8"
+        )
 
         def run(cmd, **kwargs):
             if cmd[0] == "iverilog":
-                assert Path(cmd[-1]) == source
+                assert Path(cmd[-2]) == source
+                assert str(project / "include") in cmd
+                assert "-DFEATURE=1" in cmd
                 executable = Path(cmd[cmd.index("-o") + 1])
                 assert executable.parent.parent == scratch_dir / "scratch"
                 executable.touch()

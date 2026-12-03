@@ -46,6 +46,110 @@ def _completed(cmd, stdout="", returncode=0):
     return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr="")
 
 
+@pytest.mark.parametrize(
+    ("directive", "message"),
+    [
+        ("-f files.f", "Cyclic filelist reference"),
+        ("-f missing.f", "missing.f"),
+    ],
+)
+def test_bad_nested_filelist_is_an_input_error(
+    monkeypatch, scratch_dir, directive, message
+) -> None:
+    from fpgazero_mcp.tools.simulate import simulate
+
+    (scratch_dir / "files.f").write_text(directive + "\n", encoding="utf-8")
+    (scratch_dir / "top.v").write_text("module top; endmodule\n", encoding="utf-8")
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+
+    result = simulate(project_dir=str(scratch_dir), testbench="module tb; endmodule")
+    assert result["error_code"] == "invalid_input"
+    assert message in result["error"]
+    run.assert_not_called()
+
+
+def test_project_lint_rejects_paths_outside_scratch(monkeypatch, scratch_dir) -> None:
+    from fpgazero_mcp.tools.lint import lint_project
+
+    outside = scratch_dir / "untouched.v"
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    result = lint_project({str(outside): "module top; endmodule"})
+    assert result["error_code"] == "invalid_input"
+    assert not outside.exists()
+    run.assert_not_called()
+
+
+def test_project_lint_preserves_vhdl_suffix(monkeypatch) -> None:
+    from fpgazero_mcp.tools.lint import lint_project
+
+    def run(cmd, **_kwargs):
+        assert Path(cmd[-1]).name == "top.vhdl"
+        return _completed(cmd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert lint_project({"top.vhdl": "entity top is end;"}, language="vhdl")["success"]
+
+
+def test_simulation_compiles_design_before_a_separate_testbench(monkeypatch) -> None:
+    from fpgazero_mcp.tools.simulate import simulate
+
+    package = "package demo; localparam int VALUE = 1; endpackage"
+    design = "module top; endmodule"
+    testbench = "module tb; import demo::*; top dut(); endmodule"
+
+    def run(cmd, **_kwargs):
+        if cmd[0] == "iverilog":
+            paths = [Path(arg) for arg in cmd[-3:]]
+            assert [path.read_text(encoding="utf-8") for path in paths] == [
+                package,
+                design,
+                testbench,
+            ]
+            assert paths[1].name == paths[2].name == "testbench.v"
+            assert paths[1] != paths[2]
+        return _completed(cmd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = simulate(
+        files={"demo.sv": package, "testbench.v": design},
+        testbench=testbench,
+        language="systemverilog",
+    )
+    assert result["success"], result
+
+
+def test_vhdl_simulation_keeps_a_design_file_named_testbench(monkeypatch) -> None:
+    from fpgazero_mcp.tools.simulate import simulate
+
+    design = "entity design is end; architecture rtl of design is begin end;"
+    testbench = "entity tb is end; architecture sim of tb is begin end;"
+    analyzed = []
+
+    def run(cmd, **_kwargs):
+        if "-a" in cmd:
+            path = Path(cmd[-1])
+            analyzed.append((path, path.read_text(encoding="utf-8")))
+        return _completed(cmd)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = simulate(
+        files={"testbench.vhd": design}, testbench=testbench, language="vhdl"
+    )
+    assert result["success"], result
+    assert [contents for _, contents in analyzed] == [design, testbench]
+    assert analyzed[0][0] != analyzed[1][0]
+
+
+@pytest.mark.parametrize(("count", "expected"), [(0, "pass"), (1, "fail")])
+def test_simulation_verdict_uses_nonzero_uvm_counts(count, expected) -> None:
+    from fpgazero_mcp.tools.simulate import _parse_verdict
+
+    stdout = f"TEST PASSED\nUVM_ERROR :    {count}\nUVM_FATAL :    0\n"
+    assert _parse_verdict(stdout, "", 0)["verdict"] == expected
+
+
 ROUTED_LOG = """\
 ****** Vivado v2025.2 (64-bit)
 Command: synth_design -top top -part xc7a35tcpg236-1
