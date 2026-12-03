@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 
 from fpgazero_mcp.paths import user_cores_dir
@@ -62,13 +63,16 @@ class CoreRegistry:
             self._dir = user_cores_dir()
             self._search_dirs = [BUILTIN_CORES_DIR, self._dir]
         self._cache: dict[str, tuple[CoreManifest, Path]] = {}
+        self._reload_lock = threading.Lock()
         self._load_all()
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _load_dir(self, directory: Path) -> None:
+    def _load_dir(
+        self, directory: Path, cache: dict[str, tuple[CoreManifest, Path]]
+    ) -> None:
         """Scan one directory for core.json manifests and add them to cache."""
         if not directory.exists():
             return
@@ -86,18 +90,20 @@ class CoreRegistry:
                     if rel.is_absolute() or ".." in rel.parts or fname.startswith("/"):
                         raise ValueError(f"Unsafe file path: {fname}")
                 # Later paths override earlier ones for the same name
-                self._cache[manifest.name] = (manifest, core_dir)
+                cache[manifest.name] = (manifest, core_dir)
             except Exception as exc:
                 LOG.warning("Could not load %s: %s", manifest_path, exc)
 
-    def _load_all(self) -> None:
-        self._cache.clear()
-        # Built-in cores first, then imported cores, then extra paths
-        # (later paths win on name clash).
-        for directory in self._search_dirs:
-            self._load_dir(directory)
-        for extra in _extra_core_paths():
-            self._load_dir(extra)
+    def _load_all(self) -> int:
+        # Queries can keep reading the previous snapshot while a reload scans
+        # the filesystem. Publish only after all paths have been scanned.
+        with self._reload_lock:
+            cache: dict[str, tuple[CoreManifest, Path]] = {}
+            # Built-in cores first, then imported cores, then extra paths.
+            for directory in [*self._search_dirs, *_extra_core_paths()]:
+                self._load_dir(directory, cache)
+            self._cache = cache
+            return len(cache)
 
     def reload(self) -> dict:
         """Re-scan all core directories and rebuild the cache.
@@ -105,10 +111,9 @@ class CoreRegistry:
         Call this after modifying config.json, adding cores to disk,
         or changing the USERCORES_PATH environment variable.
         """
-        self._load_all()
         return {
             "success": True,
-            "cores_loaded": len(self._cache),
+            "cores_loaded": self._load_all(),
             "message": "Registry reloaded.",
         }
 
@@ -122,7 +127,7 @@ class CoreRegistry:
     def list_cores(self, category: str | None = None) -> list[dict]:
         """Return a summary list of all available IP cores, optionally filtered by category."""
         results = []
-        for name, (manifest, core_dir) in self._cache.items():
+        for manifest, core_dir in self._cache.values():
             if category and manifest.category != category:
                 continue
             results.append(
@@ -141,13 +146,14 @@ class CoreRegistry:
 
     def get_core(self, name: str) -> dict:
         """Return the full manifest and HDL source for a named core."""
-        if name not in self._cache:
+        entry = self._cache.get(name)
+        if entry is None:
             return {
                 "error": f"Core '{name}' not found. Use list_ip_cores to see available cores.",
                 "error_code": "core_not_found",
             }
 
-        manifest, core_dir = self._cache[name]
+        manifest, core_dir = entry
         files: dict[str, str] = {}
         for filename in manifest.files:
             rel = Path(filename)
@@ -327,7 +333,8 @@ class CoreRegistry:
         port_lines = [f"        .{port}({port})" for port in manifest_data["ports"]]
         port_block = "\n" + ",\n".join(port_lines) + "\n    "
 
-        snippet = f"    {name}{param_block} {inst} ({port_block});\n"
+        module = manifest_data.get("top_module", name)
+        snippet = f"    {module}{param_block} {inst} ({port_block});\n"
 
         return {
             "manifest": manifest_data,

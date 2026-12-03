@@ -208,6 +208,46 @@ def _fake_vivado(monkeypatch, stdout: str, returncode: int = 0, write_bit=True):
     return scripts
 
 
+def test_vivado_uses_active_clock_and_rejects_hold_failure(
+    monkeypatch, scratch_dir
+) -> None:
+    from fpgazero_mcp.tools.pnr import place_and_route
+
+    log = ROUTED_LOG + (
+        " WNS(ns) TNS(ns) TNS Failing Endpoints TNS Total Endpoints WHS(ns) THS(ns)\n"
+        " ------- ------- --------------------- ------------------- ------- -------\n"
+        "   0.100   0.000                     0                   1  -0.200  -0.200\n"
+    )
+    _fake_vivado(monkeypatch, log)
+    result = place_and_route(
+        code="module top; endmodule",
+        top_module="top",
+        target="xilinx",
+        device="xc7a35tcpg236-1",
+        target_mhz=100.0,
+        work_dir=str(scratch_dir),
+        constraints=(
+            "# create_clock -period 2 [get_ports clk]\n"
+            "create_clock -period 10 [get_ports clk]\n"
+        ),
+    )
+    assert result["success"], result
+    timing = result["timing"]
+    assert timing["period_ns"] == 10.0
+    assert timing["max_freq_mhz"] > 100.0
+    assert timing["meets_timing"] is False
+    assert timing["meets_target"] is False
+
+
+def test_vivado_does_not_infer_frequency_from_multiple_clocks() -> None:
+    from fpgazero_mcp.tools.vivado import _xdc_clock_period
+
+    assert (
+        _xdc_clock_period("create_clock -period 20 clk\ncreate_clock -period 10 clk2\n")
+        is None
+    )
+
+
 # --- Vivado "routed" --------------------------------------------------------
 
 
@@ -258,8 +298,9 @@ class TestVivadoRouted:
 # --- close_timing keeps the winner's bitstream -------------------------------
 
 
-def test_close_timing_returns_the_best_attempts_bitstream(
-    monkeypatch, scratch_dir
+@pytest.mark.parametrize("blocked", [False, True])
+def test_close_timing_preserves_the_best_attempts_bitstream(
+    monkeypatch, scratch_dir, blocked
 ) -> None:
     from fpgazero_mcp.tools.timing import close_timing
 
@@ -284,6 +325,8 @@ def test_close_timing_returns_the_best_attempts_bitstream(
 
     monkeypatch.setattr("fpgazero_mcp.tools.pnr.place_and_route", fake_pnr)
     monkeypatch.setenv("FPGAZERO_ALLOWED_DIRS", str(scratch_dir))
+    if blocked:
+        (scratch_dir / "best.asc").mkdir()
     out = close_timing(
         code="module top; endmodule",
         top_module="top",
@@ -293,6 +336,11 @@ def test_close_timing_returns_the_best_attempts_bitstream(
         seeds=[1, 2, 3],
         work_dir=str(scratch_dir),
     )
+    if blocked:
+        assert out["error_code"] == "internal_error"
+        assert "Could not preserve attempt 1" in out["error"]
+        assert len(calls) == 1
+        return
     assert out["best_attempt"] == 2
     assert out["requires_packing"] is True
     assert Path(out["bitstream_path"]).read_text(encoding="utf-8") == "attempt2"

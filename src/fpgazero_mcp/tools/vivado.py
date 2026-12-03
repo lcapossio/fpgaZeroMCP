@@ -61,13 +61,15 @@ ROUTE_DIRECTIVES = (
     "RuntimeOptimized",
 )
 
-# create_clock -period <ns> in XDC text
-_RE_XDC_PERIOD = re.compile(r"create_clock\s+[^\n]*-period\s+([\d.]+)")
-
 # A number that can't swallow a sentence-ending period: Vivado prints
 # "Post Placement Timing Summary WNS=6.361. For the most ...", and a
 # [\d.]+ capture there makes float() raise.
 _NUM = r"-?(?:\d+(?:\.\d*)?|\.\d+)"
+
+_RE_XDC_CLOCK = re.compile(r"\bcreate_(?:generated_)?clock\b")
+_RE_XDC_PERIOD = re.compile(
+    rf"\bcreate_clock[ \t]+[^;\n]*?-period[ \t]+({_NUM})(?=\s|$)"
+)
 
 # route_design inline summary: "Estimated Timing Summary | WNS=0.087 | TNS=0.000"
 # Several appear per run (placement estimates, then routing); the last wins.
@@ -171,6 +173,23 @@ def _generate_tcl(
     return "\n".join(lines) + "\n"
 
 
+def _xdc_clock_period(xdc: str) -> float | None:
+    """Return the period of a single literal clock constraint, when available."""
+    active = "\n".join(
+        line for line in xdc.splitlines() if not line.lstrip().startswith("#")
+    )
+    # A global timing summary cannot be converted to a frequency when its
+    # worst slack could come from a clock with a different period.
+    if len(_RE_XDC_CLOCK.findall(active)) != 1:
+        return None
+    match = _RE_XDC_PERIOD.search(active)
+    if match:
+        period = float(match[1])
+        if period > 0:
+            return period
+    return None
+
+
 def _parse_timing(log: str, clock_period_ns: float | None) -> dict:
     """Extract WNS/TNS/WHS/THS; derive fmax when the clock period is known."""
     timing: dict = {}
@@ -189,10 +208,11 @@ def _parse_timing(log: str, clock_period_ns: float | None) -> dict:
             timing["tns_ns"] = float(tns_all[-1])
 
     wns = timing.get("wns_ns")
-    if clock_period_ns and wns is not None and clock_period_ns > wns:
-        timing["period_ns"] = clock_period_ns
-        timing["max_freq_mhz"] = round(1000.0 / (clock_period_ns - wns), 2)
-        timing["meets_timing"] = wns >= 0
+    if wns is not None:
+        timing["meets_timing"] = wns >= 0 and timing.get("whs_ns", 0) >= 0
+        if clock_period_ns and clock_period_ns > wns:
+            timing["period_ns"] = clock_period_ns
+            timing["max_freq_mhz"] = round(1000.0 / (clock_period_ns - wns), 2)
     return timing
 
 
@@ -339,9 +359,7 @@ def vivado_place_and_route(
         clock_period_ns: float | None = None
         if xdc_file and os.path.isfile(xdc_file):
             with open(xdc_file, "r", encoding="utf-8", errors="replace") as f:
-                m = _RE_XDC_PERIOD.search(f.read())
-            if m:
-                clock_period_ns = float(m.group(1))
+                clock_period_ns = _xdc_clock_period(f.read())
 
         try:
             script = _generate_tcl(

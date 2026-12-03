@@ -1,5 +1,6 @@
 {
   "name": "uart",
+  "top_module": "impl_top",
   "version": "master",
   "description": "A simple implementation of a UART modem in Verilog.",
   "author": "ben-marshall",
@@ -15,7 +16,14 @@
     "verilog-hdl"
   ],
   "parameters": {},
-  "ports": {},
+  "ports": {
+    "clk": { "direction": "input", "width": 1 },
+    "sw_0": { "direction": "input", "width": 1 },
+    "sw_1": { "direction": "input", "width": 1 },
+    "uart_rxd": { "direction": "input", "width": 1 },
+    "uart_txd": { "direction": "output", "width": 1 },
+    "led": { "direction": "output", "width": 8 }
+  },
   "files": [
     "rtl/impl_top.v",
     "rtl/uart_rx.v",

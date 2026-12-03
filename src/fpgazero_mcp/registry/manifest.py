@@ -85,6 +85,7 @@ class CoreManifest:
     tags: list[str] = field(default_factory=list)
     parameters: dict[str, ParameterSpec] = field(default_factory=dict)
     ports: dict[str, PortSpec] = field(default_factory=dict)
+    top_module: str | None = None
 
     @classmethod
     def model_validate(cls, data: dict) -> CoreManifest:
@@ -141,6 +142,12 @@ class CoreManifest:
             raise ValidationError("ports must be a dict")
         ports = {k: PortSpec.from_dict(v) for k, v in ports_raw.items()}
 
+        top_module = data.get("top_module")
+        if top_module is not None and (
+            not isinstance(top_module, str) or not top_module.strip()
+        ):
+            raise ValidationError("top_module must be a non-empty string")
+
         return cls(
             name=data["name"],
             version=data["version"],
@@ -153,8 +160,12 @@ class CoreManifest:
             tags=list(tags),
             parameters=parameters,
             ports=ports,
+            top_module=top_module,
         )
 
     def model_dump(self) -> dict:
         """Serialize to a dict (pydantic-compatible name)."""
-        return asdict(self)
+        data = asdict(self)
+        if self.top_module is None:
+            del data["top_module"]
+        return data

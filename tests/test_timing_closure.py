@@ -56,7 +56,6 @@ def _attempt(fmax=None, routed=True, wns=None, **extra):
         "routed": routed,
         "timing": t,
         "utilization": {"lut_used": 100},
-        "bitstream_path": "/out/design.bin" if routed else None,
     }
     r.update(extra)
     return r
@@ -75,7 +74,7 @@ def _mock_pnr(monkeypatch, results):
         fmax = (res.get("timing") or {}).get("max_freq_mhz")
         if target and fmax is not None:
             res["timing"] = {**res["timing"], "target_mhz": target}
-            res["timing"]["meets_target"] = fmax >= target
+            res["timing"].setdefault("meets_target", fmax >= target)
         return res
 
     monkeypatch.setattr("fpgazero_mcp.tools.pnr.place_and_route", fake, raising=True)
@@ -110,6 +109,19 @@ class TestNextpnrFailLogIsUsable:
         t = _parse_timing(NEXTPNR_PASS)
         assert t["max_freq_mhz"] == 68.42
 
+    def test_uses_routed_observation_for_each_clock(self) -> None:
+        from fpgazero_mcp.tools.pnr import _parse_timing
+
+        log = (
+            "Info: Max frequency for clock 'sys': 180.0 MHz\n"
+            "Info: Max frequency for clock 'io': 130.0 MHz\n"
+            "Info: Max frequency for clock 'io': 90.0 MHz\n"
+            "Info: Max frequency for clock 'sys': 150.0 MHz\n"
+        )
+        timing = _parse_timing(log)
+        assert timing["max_freq_mhz"] == 90.0
+        assert timing["max_freq_mhz_by_clock"] == {"sys": 150.0, "io": 90.0}
+
 
 class TestAttemptMetric:
     def test_unrouted_ranks_below_everything(self) -> None:
@@ -137,6 +149,16 @@ class TestAttemptMetric:
 
 
 class TestValidation:
+    @pytest.mark.parametrize("args", [["--seed", "42"], ["--seed=42"]])
+    def test_conflicting_nextpnr_seed_is_rejected(self, args) -> None:
+        from fpgazero_mcp.tools.pnr import place_and_route
+
+        design = dict(code="x", top_module="top", board="icebreaker", nextpnr_args=args)
+        result = place_and_route(**design, seed=1)
+        assert result["error_code"] == "invalid_input"
+        result = close_timing(**design, seeds=[1, 2])
+        assert result["error_code"] == "invalid_input"
+
     def test_litex_rejected(self) -> None:
         r = close_timing(code="x", top_module="top", backend="litex")
         assert r["error_code"] == "invalid_input"
@@ -233,7 +255,6 @@ class TestSweep:
         assert r["closed"] is False
         assert r["achieved_mhz"] == 46.0
         assert r["margin_mhz"] == -2.0
-        assert r["bitstream_path"] == "/out/design.bin"
         assert "Did not close 48.0 MHz" in r["summary"]
         assert "range 44.12-46.0 MHz" in r["summary"]
 
@@ -416,6 +437,24 @@ class TestNetlistReuse:
 
 
 class TestVivadoSweep:
+    def test_sweep_selects_the_attempt_that_meets_timing(self, monkeypatch) -> None:
+        hold_failure = _attempt(
+            timing={"max_freq_mhz": 150, "whs_ns": -0.2, "meets_target": False}
+        )
+        closed = _attempt(fmax=140)
+        _mock_pnr(monkeypatch, [hold_failure, closed])
+        result = close_timing(
+            code="x",
+            top_module="top",
+            target="xilinx",
+            target_mhz=100,
+            max_attempts=2,
+            stop_when_met=False,
+        )
+        assert result["closed"] is True
+        assert result["best_attempt"] == 2
+        assert result["achieved_mhz"] == 140
+
     def test_iterates_strategies_not_seeds(self, monkeypatch) -> None:
         calls = _mock_pnr(
             monkeypatch, [_attempt(wns=-1.0), _attempt(wns=-0.2), _attempt(wns=0.4)]
@@ -686,6 +725,42 @@ class TestPnrSeedArgs:
         )
         assert not any(c[0] == "yosys" for c in second), "yosys should be skipped"
         assert r["netlist_reused"] is True
+
+    def test_reused_netlist_can_route_with_a_short_timeout(
+        self, monkeypatch, scratch_dir
+    ) -> None:
+        self._run(monkeypatch, scratch_dir, [], self.DESIGN_A)
+        captured: list[list[str]] = []
+        result = self._run(
+            monkeypatch,
+            scratch_dir,
+            captured,
+            self.DESIGN_A,
+            reuse_netlist=True,
+            timeout=8,
+        )
+        assert result["success"], result
+        assert result["netlist_reused"] is True
+        assert [command[0] for command in captured] == ["nextpnr-ice40"]
+
+    def test_external_memory_data_forces_resynthesis(
+        self, monkeypatch, scratch_dir
+    ) -> None:
+        memory = scratch_dir / "firmware.hex"
+        memory.write_text("00\n", encoding="utf-8")
+        design = (
+            "module top; reg [7:0] rom [0:1]; "
+            f'initial $readmemh("{memory.as_posix()}", rom); endmodule'
+        )
+        self._run(monkeypatch, scratch_dir, [], design)
+        memory.write_text("ff\n", encoding="utf-8")
+        captured: list[list[str]] = []
+        result = self._run(
+            monkeypatch, scratch_dir, captured, design, reuse_netlist=True
+        )
+        assert any(command[0] == "yosys" for command in captured)
+        assert result["netlist_reused"] is False
+        assert "$readmemh" in result["netlist_reuse_skipped"]
 
     def test_reuse_refuses_netlist_it_did_not_produce(
         self, monkeypatch, scratch_dir

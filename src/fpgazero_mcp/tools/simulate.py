@@ -59,6 +59,7 @@ def _simulate_verilog(
 ) -> dict:
     """Compile and run a Verilog simulation using Icarus Verilog (iverilog + vvp)."""
     with temporary_workspace("sim_") as tmpdir:
+        tmpdir = os.path.abspath(tmpdir)
         design_paths, err = resolve_sources(code, files, project_dir, language, tmpdir)
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}
@@ -149,6 +150,7 @@ def _simulate_vhdl(
         }
 
     with temporary_workspace("sim_vhdl_") as tmpdir:
+        tmpdir = os.path.abspath(tmpdir)
         design_paths, err = resolve_sources(code, files, project_dir, "vhdl", tmpdir)
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}

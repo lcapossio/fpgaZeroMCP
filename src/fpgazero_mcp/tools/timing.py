@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import os
 import shutil
+from tempfile import TemporaryDirectory
 from typing import Callable
 from uuid import uuid4
 
 from fpgazero_mcp.paths import data_root
 from fpgazero_mcp.tools.boards import get_board_preset
-from fpgazero_mcp.tools.errors import err, INVALID_INPUT
+from fpgazero_mcp.tools.errors import INTERNAL_ERROR, INVALID_INPUT, err
 from fpgazero_mcp.tools.progress import make_reporter
 
 #: Hard ceiling on max_attempts * timeout. A sweep that cannot finish inside an
@@ -72,20 +73,20 @@ VIVADO_STRATEGIES: tuple[dict, ...] = (
 def _attempt_metric(attempt: dict) -> tuple:
     """Sort key for picking the best attempt; larger is better.
 
-    fmax is the comparable number when available. Vivado only yields one when
-    the XDC gave a clock period, so fall back to worst-negative-slack, which is
-    always present once routing finished.
+    A routed attempt meeting the target outranks a miss. Compare fmax when
+    available, with worst negative slack as a fallback for Vivado.
     """
     if not attempt.get("routed"):
-        return (0, float("-inf"))
+        return (False, False, 0, float("-inf"))
     timing = attempt.get("timing") or {}
+    meets_target = attempt.get("meets_target") is True
     fmax = timing.get("max_freq_mhz")
     if fmax is not None:
-        return (2, float(fmax))
+        return (True, meets_target, 2, float(fmax))
     wns = timing.get("wns_ns")
     if wns is not None:
-        return (1, float(wns))
-    return (1, float("-inf"))
+        return (True, meets_target, 1, float(wns))
+    return (True, meets_target, 1, float("-inf"))
 
 
 def _over_budget(attempts: int, timeout: int) -> dict:
@@ -178,6 +179,13 @@ def close_timing(
         package = package or preset.get("package", "")
 
     is_vivado = backend == "vivado" or target == "xilinx"
+    from fpgazero_mcp.tools.pnr import has_nextpnr_seed_arg, place_and_route
+
+    if not is_vivado and has_nextpnr_seed_arg(nextpnr_args):
+        return err(
+            INVALID_INPUT,
+            "Use seeds to choose sweep seeds. Remove --seed from nextpnr_args.",
+        )
 
     effective_target = target_mhz
     if effective_target is None and preset and preset.get("clock_mhz"):
@@ -236,8 +244,6 @@ def close_timing(
         sweep_dir = str(data_root() / "timing" / uuid4().hex)
         os.makedirs(sweep_dir, exist_ok=True)
         owns_dir = True
-
-    from fpgazero_mcp.tools.pnr import place_and_route
 
     attempts: list[dict] = []
     results: list[dict] = []
@@ -299,12 +305,22 @@ def close_timing(
                 src = result["bitstream_path"]
                 dst = os.path.join(sweep_dir, "best" + os.path.splitext(src)[1])
                 try:
-                    shutil.copyfile(src, dst)
-                except OSError:
-                    pass
-                else:
-                    result["bitstream_path"] = dst
-                    best_metric = metric
+                    with TemporaryDirectory(
+                        prefix=".winner-", dir=sweep_dir
+                    ) as scratch:
+                        snapshot = os.path.join(scratch, os.path.basename(dst))
+                        shutil.copyfile(src, snapshot)
+                        os.replace(snapshot, dst)
+                except OSError as exc:
+                    return err(
+                        INTERNAL_ERROR,
+                        f"Could not preserve attempt {i + 1} output at '{dst}': {exc}",
+                        stage="close_timing",
+                        work_dir=sweep_dir,
+                        attempts=attempts,
+                    )
+                result["bitstream_path"] = dst
+                best_metric = metric
 
         # A toolchain that is absent or a design that will not synthesize will
         # fail identically on every attempt; stop rather than burn the budget.
@@ -389,9 +405,14 @@ def close_timing(
             value = a.get("max_freq_mhz")
             if value is not None:
                 spread.append(float(value))
+        best_frequency = (
+            f"best was {achieved} MHz"
+            if achieved is not None
+            else "no clock frequency could be estimated"
+        )
         out["summary"] = (
             f"Did not close {effective_target} MHz in {len(attempts)} attempt(s); "
-            f"best was {achieved} MHz"
+            + best_frequency
             + (f" (range {min(spread)}-{max(spread)} MHz). " if spread else ". ")
             + (
                 "Try more strategies, or reduce the clock."

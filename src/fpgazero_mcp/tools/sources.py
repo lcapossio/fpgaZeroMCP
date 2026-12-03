@@ -148,7 +148,7 @@ def resolve_sources(
     """Resolve HDL source files from one of three input modes.
 
     Returns (list_of_file_paths, error_string_or_None).
-    Paths are absolute; for code/files modes they live inside tmpdir.
+    Project paths are absolute. Inline and files inputs are written in tmpdir.
 
     In project_dir mode, if a files.f filelist exists in the project root,
     it is used instead of globbing. This supports compile order, +incdir+,
@@ -168,6 +168,7 @@ def resolve_sources(
             return [], path_err
         if not os.path.isdir(project_dir):
             return [], f"project_dir does not exist: '{project_dir}'"
+        project_dir = os.path.abspath(project_dir)
         # Check for filelist first (files.f, sources.f)
         for filelist_name in ("files.f", "sources.f"):
             filelist_path = os.path.join(project_dir, filelist_name)

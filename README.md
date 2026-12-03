@@ -18,7 +18,7 @@ Ask your AI to search for cores, pull them in, lint HDL, synthesize a multi-file
 - **Constraint auto-detection**: finds `.pcf`/`.lpf`/`.pdc`/`.cst`/`.xdc` in your project directory
 - **Bitstream programming**: flash via `iceprog` (iCE40) or `openFPGALoader` (ECP5/Gowin/Nexus/Xilinx)
 - **First-class Vivado flow**: `place_and_route` with `target="xilinx"` runs the full Vivado batch flow (auto-generated TCL: synth, place, route, `write_bitstream`) — no TCL knowledge needed; plus raw batch runs through `start_build`, Xilinx builds through LiteX, and structured Vivado log parsing in `build_status`
-- **Timing closure loop**: `close_timing` sweeps nextpnr placer seeds (synthesizing once and reusing the netlist) or Vivado strategy directives until the clock target is met, reporting every attempt and returning the best bitstream
+- **Timing closure loop**: `close_timing` sweeps nextpnr placer seeds or Vivado strategies, reuses eligible nextpnr netlists, and returns the best attempt's output
 - **Formal verification**: `formal_verify` drives SymbiYosys — bounded model checking, unbounded k-induction proofs, and cover-reachability, returning the failing assertion and counterexample trace
 - **Simulation verdict parsing**: PASS/FAIL/UVM pattern detection with VCD signal summary
 - **Background builds**: long-running synthesis/PnR with status polling and a strict EDA-only command allowlist
@@ -450,6 +450,7 @@ python example.py   # runs the built-in demo
 ```json
 {
   "name": "my_core",
+  "top_module": "my_core_impl",
   "version": "1.0.0",
   "description": "...",
   "author": "you",
@@ -466,6 +467,8 @@ python example.py   # runs the built-in demo
   "files": ["my_core.v"]
 }
 ```
+
+Set the optional `top_module` when the HDL module and registry entry have different names. `generate_ip` defaults to `name`.
 
 ---
 

@@ -1333,7 +1333,7 @@ async def handle_call_tool(name: str, arguments: dict) -> CallToolResult:
 
                 result = await asyncio.to_thread(check_tools)
             case "reload_registry":
-                result = _registry().reload()
+                result = await asyncio.to_thread(_registry().reload)
             case "cleanup_build_logs":
                 from fpgazero_mcp.tools.build_manager import BuildManager
 

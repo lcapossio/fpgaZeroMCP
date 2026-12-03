@@ -51,6 +51,11 @@ OUTPUT_EXT = {
 }
 
 
+def has_nextpnr_seed_arg(args: list[str] | None) -> bool:
+    """Whether the extra arguments already specify a nextpnr seed."""
+    return any(arg == "--seed" or arg.startswith("--seed=") for arg in args or ())
+
+
 def _find_constraints(project_dir: str, target: str) -> str | None:
     """Auto-detect a constraint file in project_dir for the given target.
 
@@ -95,26 +100,32 @@ def _header_files(include_dirs: list[str], src_paths: list[str]) -> list[str]:
     return headers
 
 
-def _inputs_digest(script: str, src_paths: list[str]) -> str:
+def _inputs_digest(script: str, src_paths: list[str]) -> tuple[str, str]:
     """Fingerprint the synthesis inputs: the yosys script plus every source.
 
     Used to decide whether a netlist in a persistent work_dir still matches the
     design. Content-based rather than mtime-based on purpose: resolve_sources
     rewrites code/files sources into the work_dir on every run, so their mtimes
     are always newer than the netlist and an mtime check would never reuse.
+    Returns the digest and any reason those inputs are unsafe to cache.
     """
     h = hashlib.sha256()
     h.update(script.encode("utf-8"))
+    issue = ""
     for path in sorted(src_paths):
         h.update(os.path.basename(path).encode("utf-8"))
         try:
             with open(path, "rb") as f:
-                h.update(f.read())
+                data = f.read()
         except OSError:
-            # Unreadable source: make the digest unmatchable so we re-synthesize
-            # rather than reuse a netlist we cannot vouch for.
-            h.update(b"<unreadable>")
-    return h.hexdigest()
+            issue = "could not fingerprint all synthesis inputs"
+            continue
+        h.update(data)
+        if b"$readmemh" in data or b"$readmemb" in data:
+            # Yosys embeds initialized memory during synthesis. General HDL
+            # can compute the filename, so the source digest is insufficient.
+            issue = "HDL uses $readmemh or $readmemb; memory data can change"
+    return h.hexdigest(), issue
 
 
 def place_and_route(
@@ -231,17 +242,15 @@ def place_and_route(
         )
         if board:
             result["board"] = board
-        if target_mhz and "timing" in result:
-            result["timing"]["target_mhz"] = target_mhz
-            fmax = result["timing"].get("max_freq_mhz")
-            if fmax is not None:
-                result["timing"]["meets_target"] = fmax >= target_mhz
-        elif preset and preset.get("clock_mhz") and "timing" in result:
-            target_mhz = preset["clock_mhz"]
-            result["timing"]["target_mhz"] = target_mhz
-            fmax = result["timing"].get("max_freq_mhz")
-            if fmax is not None:
-                result["timing"]["meets_target"] = fmax >= target_mhz
+        effective_target = target_mhz or (preset or {}).get("clock_mhz")
+        timing = result.get("timing")
+        if effective_target and timing is not None:
+            timing["target_mhz"] = effective_target
+            fmax = timing.get("max_freq_mhz")
+            if timing.get("whs_ns", 0) < 0:
+                timing["meets_target"] = False
+            elif fmax is not None:
+                timing["meets_target"] = fmax >= effective_target
         return result
 
     if not target or target not in NEXTPNR_BIN:
@@ -290,6 +299,12 @@ def place_and_route(
         return {
             "success": False,
             "error": "reuse_netlist requires work_dir (the netlist is read from it).",
+            "error_code": "invalid_input",
+        }
+    if seed is not None and has_nextpnr_seed_arg(nextpnr_args):
+        return {
+            "success": False,
+            "error": "Specify the seed using either seed or nextpnr_args, not both.",
             "error_code": "invalid_input",
         }
 
@@ -362,12 +377,12 @@ def place_and_route(
         netlist_reused = False
 
         stamp_path = netlist_json + ".inputs"
-        digest = _inputs_digest(
+        digest, fingerprint_issue = _inputs_digest(
             script, src_paths + _header_files(include_dirs, src_paths)
         )
-        reuse_skipped_reason = ""
+        reuse_skipped_reason = fingerprint_issue if reuse_netlist else ""
 
-        if reuse_netlist:
+        if reuse_netlist and not reuse_skipped_reason:
             if not os.path.exists(netlist_json):
                 reuse_skipped_reason = "no netlist.json in work_dir yet"
             else:
@@ -392,6 +407,16 @@ def place_and_route(
         else:
             synth_timeout = min(max(timeout // 3, 30), timeout)
             report(0.1, "running yosys synthesis")
+            if use_persistent:
+                try:
+                    Path(stamp_path).unlink(missing_ok=True)
+                except OSError as exc:
+                    return {
+                        "success": False,
+                        "stage": "synthesis",
+                        "error": f"Could not invalidate the previous netlist fingerprint: {exc}",
+                        "error_code": "synthesis_failed",
+                    }
             try:
                 synth = subprocess.run(
                     ["yosys", "-s", ys_script],
@@ -437,7 +462,7 @@ def place_and_route(
 
             # Record what this netlist was built from, so a later
             # reuse_netlist run can tell whether it is still valid.
-            if use_persistent:
+            if use_persistent and not fingerprint_issue:
                 try:
                     with open(stamp_path, "w", encoding="utf-8") as f:
                         f.write(digest)
@@ -473,7 +498,7 @@ def place_and_route(
             effective_cst,
         )
         extra_args = list(nextpnr_args or [])
-        if seed is not None and "--seed" not in extra_args:
+        if seed is not None:
             extra_args += ["--seed", str(seed)]
         if allow_timing_fail and "--timing-allow-fail" not in extra_args:
             # Without this nextpnr treats a missed clock constraint as a hard
@@ -483,18 +508,16 @@ def place_and_route(
         if extra_args:
             cmd.extend(extra_args)
 
-        pnr_timeout = int(deadline - _time.monotonic())
-        if pnr_timeout < 10:
+        pnr_timeout = deadline - _time.monotonic()
+        if pnr_timeout <= 0:
             return {
                 "success": False,
                 "stage": "place_and_route",
                 "error": (
-                    f"Synthesis used most of the {timeout} s budget; "
-                    f"only {max(pnr_timeout, 0)} s remain for PnR. "
-                    "Increase timeout or simplify the design."
+                    f"The {timeout} s build timeout expired before place and route."
                 ),
                 "error_code": "timeout",
-                "synth_log": synth.stdout,
+                "synth_log": synth_stdout,
             }
         try:
             pnr = subprocess.run(
@@ -513,12 +536,12 @@ def place_and_route(
         except subprocess.TimeoutExpired:
             return {
                 "success": False,
-                "error": f"Place and route timed out after {pnr_timeout} s.",
+                "error": f"Place and route timed out after {pnr_timeout:.2f} s.",
                 "error_code": "timeout",
             }
 
         report(0.9, "place and route finished, collecting results")
-        combined_output = pnr.stdout + pnr.stderr
+        combined_output = pnr.stdout + "\n" + pnr.stderr
         pnr_ok = pnr.returncode == 0
 
         # Keep full logs on failure; truncate on success so routine runs
@@ -658,15 +681,24 @@ def _build_cmd(
 def _parse_timing(output: str) -> dict:
     timing: dict = {}
 
-    # "Max frequency for clock 'clk': 142.34 MHz (PASS at 12.00 MHz)"
-    m = re.search(r"Max frequency for clock[^:]*:\s*([\d.]+)\s*MHz", output)
-    if m:
-        timing["max_freq_mhz"] = float(m.group(1))
+    # nextpnr may print a placement estimate and a post-route result for the
+    # same clock. Use its last observation. The slowest observed clock limits
+    # the single frequency target used by the timing sweep.
+    frequencies = {}
+    for match in re.finditer(
+        r"Max frequency for clock\s+(?:'([^'\n]+)'|([^:\n]+)):\s*([\d.]+)\s*MHz",
+        output,
+    ):
+        clock = match[1] or match[2].strip()
+        frequencies[clock] = float(match[3])
+    if frequencies:
+        timing["max_freq_mhz"] = min(frequencies.values())
+        timing["max_freq_mhz_by_clock"] = frequencies
 
     # "Critical path: 7.03 ns"
-    m = re.search(r"[Cc]ritical path[^:]*:\s*([\d.]+)\s*ns", output)
-    if m:
-        timing["critical_path_ns"] = float(m.group(1))
+    paths = re.findall(r"[Cc]ritical path[^:\n]*:\s*([\d.]+)\s*ns", output)
+    if paths:
+        timing["critical_path_ns"] = float(paths[-1])
 
     return timing
 

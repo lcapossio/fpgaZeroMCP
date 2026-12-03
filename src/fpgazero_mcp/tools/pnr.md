@@ -141,12 +141,12 @@ to `false`.
 1. **Source resolution** -- Reads from `code`, `files`, or `project_dir` (with filelist and include path support)
 2. **Synthesis** -- Yosys reads HDL (Verilog/SV/VHDL), runs `synth_<target>`, writes JSON netlist
 3. **Place and route** -- nextpnr reads the netlist, places and routes with constraints
-4. **Output parsing** -- Timing (Fmax, critical path) and utilization extracted from nextpnr output
-5. **Bitstream** -- Output file base64-encoded and returned
+4. **Output parsing** -- Retains each clock's final reported frequency in `max_freq_mhz_by_clock`. The slowest reported clock sets `max_freq_mhz` for a single frequency target.
+5. **Routed output** -- Saves the output file and includes base64 on request.
 
 ## Timeout Budget
 
-The `timeout` parameter is the total budget for both stages. Synthesis gets up to 1/3 of the total (minimum 30s, capped at the total). Place-and-route gets the remaining time. If synthesis consumes the budget leaving less than 10s for PnR, the tool fails fast with a clear message.
+The `timeout` parameter is the total budget for both stages. Synthesis gets one third of the budget or 30 seconds, whichever is larger, capped at the total. Place and route uses any time remaining.
 
 ## Incremental Workflows (work_dir)
 

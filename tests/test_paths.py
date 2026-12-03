@@ -9,6 +9,7 @@ default cannot creep back in.
 """
 
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -64,6 +65,32 @@ class TestWorkspaceRoots:
         monkeypatch.setenv("FPGAZERO_DATA_DIR", str(scratch_dir))
         with temporary_workspace("pathtest_") as tmp:
             assert not Path(tmp).resolve().is_relative_to(PACKAGE_DIR)
+
+    def test_simulation_resolves_relative_project_and_scratch_paths(
+        self, monkeypatch, scratch_dir
+    ) -> None:
+        from fpgazero_mcp.tools.simulate import simulate
+
+        monkeypatch.chdir(scratch_dir)
+        monkeypatch.setenv("FPGAZERO_TMPDIR", "scratch")
+        project = scratch_dir / "project"
+        project.mkdir()
+        source = project / "top.v"
+        source.write_text("module top; endmodule\n", encoding="utf-8")
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "iverilog":
+                assert Path(cmd[-1]) == source
+                executable = Path(cmd[cmd.index("-o") + 1])
+                assert executable.parent.parent == scratch_dir / "scratch"
+                executable.touch()
+            else:
+                assert (Path(kwargs["cwd"]) / cmd[-1]).is_file()
+            return subprocess.CompletedProcess(cmd, 0, stdout="PASS", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        result = simulate(project_dir="project", testbench="module tb; endmodule")
+        assert result["success"], result
 
 
 class TestRegistryDirs:

@@ -30,8 +30,8 @@ close_timing(
 | nextpnr | `--seed N` | seconds | **once**, then reused |
 | Vivado | strategy directives | minutes | every attempt |
 
-Placer seeds do not change the netlist, so the nextpnr path synthesizes once
-and passes `reuse_netlist=True` for the remaining attempts, against one shared
+Placer seeds use the same synthesis inputs. The nextpnr path passes
+`reuse_netlist=True` for the remaining attempts against one shared
 `work_dir`. When the caller supplies a `work_dir` that already holds a netlist,
 reuse is attempted from the first attempt too: `place_and_route` records a
 SHA-256 fingerprint of the synthesis inputs (the generated `.ys` script, every
@@ -40,7 +40,9 @@ directories and source directories) beside the netlist, verifies it before reusi
 and re-synthesizes on any mismatch — reporting `netlist_reused: False` with a
 `netlist_reuse_skipped` reason. The fingerprint is content-based rather than
 mtime-based because `resolve_sources` rewrites `code`/`files` sources into the
-work_dir on every run, which would make an mtime check never reuse.
+work_dir on every run, which would make an mtime check never reuse. References
+to `$readmemh` or `$readmemb` force fresh synthesis so changes to external
+initialization data reach the output. Use `seeds` to control the sweep.
 
 Vivado strategies include a `synth_design -directive`, which does change the
 netlist, so there is nothing to reuse — which is also why the default attempt
@@ -82,9 +84,8 @@ closed: False`. The response still includes its output artifact. When
 `requires_packing` is `true`, pack it before programming the device.
 
 Every attempt writes the same output file in the shared `work_dir`, so the
-sweep copies the bitstream of the best attempt so far to `best.<ext>` there as
-it goes; `bitstream_path` points at that copy, not at a file a later, worse
-attempt overwrote.
+sweep preserves the best attempt's output as `best.<ext>`. `bitstream_path`
+points to that copy. The sweep stops with an error if the copy cannot be saved.
 
 Vivado results carry `routed` with the same meaning as nextpnr's: routing
 completed (`route_design completed successfully`), whether or not
@@ -92,9 +93,10 @@ completed (`route_design completed successfully`), whether or not
 
 ## Best-attempt selection
 
-`_attempt_metric` ranks on fmax when available, falling back to worst-negative
-slack (Vivado only derives an fmax when the XDC supplied a clock period), and
-ranks any unrouted attempt below every routed one.
+A routed attempt that meets the target takes priority. Nextpnr compares the
+slowest clock's final reported frequency. Vivado estimates frequency from an
+unambiguous literal XDC clock period, uses worst negative slack as a fallback,
+and treats negative hold slack as a timing failure.
 
 ## Budget guard
 
