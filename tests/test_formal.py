@@ -374,3 +374,30 @@ def test_formal_prove_reports_proved() -> None:
     r = formal_verify(code=PROVABLE, top_module="top", mode="prove", depth=10)
     assert r["status"] == "PASS", r.get("log")
     assert r["proved"] is True
+
+
+@pytest.mark.integration
+def test_formal_filelist_enables_failing_property() -> None:
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    if not _have_sby():
+        pytest.skip("sby/yosys not installed")
+    with TemporaryDirectory(prefix="fpgazero_formal_filelist_") as directory:
+        project = Path(directory)
+        headers = project / "headers"
+        headers.mkdir()
+        (headers / "limits.vh").write_text("`define LIMIT 4'd8\n", encoding="utf-8")
+        (project / "files.f").write_text(
+            "+define+CHECKS\n+incdir+headers\ntop.v\n", encoding="utf-8"
+        )
+        design = FALSIFIABLE.replace(
+            "  always @(posedge clk) if (!rst) assert (q < 4'd8);",
+            '`ifdef CHECKS\n`include "limits.vh"\n'
+            "  always @(posedge clk) if (!rst) assert (q < `LIMIT);\n`endif",
+        )
+        (project / "top.v").write_text(design, encoding="utf-8")
+
+        result = formal_verify(project_dir=str(project), top_module="top", depth=10)
+        assert result["status"] == "FAIL", result.get("log")
+        assert result["failed_assertions"], result.get("log")

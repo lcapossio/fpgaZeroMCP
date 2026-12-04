@@ -42,7 +42,8 @@ and re-synthesizes on any mismatch — reporting `netlist_reused: False` with a
 mtime-based because `resolve_sources` rewrites `code`/`files` sources into the
 work_dir on every run, which would make an mtime check never reuse. References
 to `$readmemh` or `$readmemb` force fresh synthesis so changes to external
-initialization data reach the output. Use `seeds` to control the sweep.
+initialization data reach the output. Include dependencies outside the
+fingerprint also force fresh synthesis. Use `seeds` to control the sweep.
 
 Vivado strategies include a `synth_design -directive`, which does change the
 netlist, so there is nothing to reuse — which is also why the default attempt

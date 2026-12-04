@@ -71,6 +71,7 @@ class TestWorkspaceRoots:
     ) -> None:
         from fpgazero_mcp.tools.simulate import simulate
 
+        scratch_dir = scratch_dir.resolve()
         monkeypatch.chdir(scratch_dir)
         monkeypatch.setenv("FPGAZERO_TMPDIR", "scratch")
         project = scratch_dir / "project"

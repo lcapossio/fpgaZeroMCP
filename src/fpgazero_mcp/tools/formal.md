@@ -102,11 +102,11 @@ Trace files (`.vcd`, and `.yw` witnesses) are copied out of the temporary
 workspace into the data root (`<data root>/formal/<id>/`) before it is deleted,
 so `counterexample_trace` and `traces` are absolute paths that stay valid.
 
-`include` lookups: sby runs yosys on its own copies of the sources, so include
-directories are passed as absolute paths. Relative `include_dirs` are resolved
-against `project_dir`; for a project, the project root and each source's
-directory are added automatically (skipped if they contain whitespace, which
-the space-separated script line can't carry).
+SymbiYosys uses its own working directory, so include directories are passed
+as absolute paths. Project filelists supply `+incdir+` and `+define+` options.
+Explicit `defines` override matching filelist macros. Relative `include_dirs`
+are resolved against `project_dir`, and the project root and source folders
+are added automatically when their names can be represented in the script.
 
 On `timeout` the whole process tree is terminated: sby starts its solvers in
 separate process groups, which a plain subprocess timeout would leave running.

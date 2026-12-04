@@ -22,7 +22,7 @@ from fpgazero_mcp.tools import proctree
 from fpgazero_mcp.tools.build_parser import parse_build_log
 from fpgazero_mcp.tools.progress import make_reporter
 from fpgazero_mcp.tools.sources import (
-    resolve_sources,
+    resolve_source_inputs,
     validate_path_in_roots,
     validate_top_module,
 )
@@ -132,6 +132,9 @@ def _generate_tcl(
     place_directive: str = "default",
     route_directive: str = "default",
     phys_opt: bool = False,
+    *,
+    include_dirs: list[str] | None = None,
+    defines: list[str] | None = None,
 ) -> str:
     """Build the non-project batch flow script.
 
@@ -156,10 +159,18 @@ def _generate_tcl(
 
     # top_module may legally contain '$' (Verilog identifier), which Tcl
     # would substitute; part and directives are allowlist-checked.
-    lines.append(
+    synth_args = [
         f"synth_design -top {_tcl_word(top_module)} -part {part}"
         f"{_flag(synth_directive)}"
-    )
+    ]
+    if language != "vhdl":
+        if include_dirs:
+            paths = " ".join(_tcl_path(directory) for directory in include_dirs)
+            synth_args.append(f"-include_dirs [list {paths}]")
+        synth_args.extend(
+            f"-verilog_define {_tcl_word(define)}" for define in defines or []
+        )
+    lines.append(" ".join(synth_args))
     lines.append("opt_design")
     lines.append(f"place_design{_flag(place_directive)}")
     if phys_opt:
@@ -334,7 +345,7 @@ def vivado_place_and_route(
 
     def _run_in(tmpdir: str) -> dict:
         tmpdir = os.path.abspath(tmpdir)
-        src_paths, err = resolve_sources(code, files, project_dir, language, tmpdir)
+        sources, err = resolve_source_inputs(code, files, project_dir, language, tmpdir)
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}
         report(0.05, "sources resolved")
@@ -363,7 +374,7 @@ def vivado_place_and_route(
 
         try:
             script = _generate_tcl(
-                src_paths,
+                sources.paths,
                 language,
                 top_module,
                 part,
@@ -373,6 +384,8 @@ def vivado_place_and_route(
                 place_directive,
                 route_directive,
                 phys_opt,
+                include_dirs=sources.include_dirs,
+                defines=sources.defines,
             )
         except ValueError as exc:
             return {"success": False, "error": str(exc), "error_code": "invalid_input"}

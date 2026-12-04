@@ -31,7 +31,7 @@ from fpgazero_mcp.tools.errors import (
 from fpgazero_mcp.tools import proctree
 from fpgazero_mcp.tools.progress import make_reporter
 from fpgazero_mcp.tools.sources import (
-    resolve_sources,
+    resolve_source_inputs,
     validate_top_module,
 )
 from fpgazero_mcp.tools.textutil import truncate_log
@@ -74,6 +74,7 @@ _ENGINE_RE = re.compile(r"summary: engine_\d+ \(([^)]+)\) returned (\w+)")
 _SUMMARY_TRACE_RE = re.compile(r"summary: (?:counterexample trace|trace): (\S+)")
 # "ERROR: syntax error, unexpected ..." from the yosys frontend inside sby
 _YOSYS_ERROR_RE = re.compile(r"^ERROR: (.+?)\s*$", re.MULTILINE)
+_UNSAFE_SCRIPT_ARG = re.compile(r'[\s;#"]')
 
 
 def _sby_script(
@@ -98,10 +99,18 @@ def _sby_script(
     flags = ["-formal"]
     if language == "systemverilog":
         flags.append("-sv")
-    for d in include_dirs or []:
-        flags.append(f"-I{d.replace(chr(92), '/')}")
-    for d in defines or []:
-        flags.append(f"-D{d}")
+    for directory in include_dirs or []:
+        if _UNSAFE_SCRIPT_ARG.search(directory):
+            raise ValueError(
+                f"Unsupported characters in formal include path: {directory!r}"
+            )
+        flags.append(f"-I{directory.replace(chr(92), '/')}")
+    macros: dict[str, str] = {}
+    for define in defines or []:
+        if _UNSAFE_SCRIPT_ARG.search(define):
+            raise ValueError(f"Unsupported characters in formal definition: {define!r}")
+        macros[define.partition("=")[0]] = define
+    flags.extend(f"-D{define}" for define in macros.values())
     flag_str = " ".join(flags)
 
     lines = [f"read {flag_str} {n}" for n in names]
@@ -279,9 +288,12 @@ def formal_verify(
     report(0.05, "Resolving sources")
 
     with temporary_workspace("formal_") as tmpdir:
-        src_paths, src_err = resolve_sources(code, files, project_dir, language, tmpdir)
+        sources, src_err = resolve_source_inputs(
+            code, files, project_dir, language, tmpdir
+        )
         if src_err:
             return err(INVALID_INPUT, src_err)
+        src_paths = sources.paths
 
         # sby copies [files] entries into its own workdir, so every source has to
         # be reachable by basename from the task file's directory. project_dir
@@ -316,6 +328,7 @@ def formal_verify(
             os.path.abspath(d if os.path.isabs(d) else os.path.join(base, d))
             for d in include_dirs or []
         ]
+        inc_dirs.extend(sources.include_dirs)
         if project_dir:
             auto = [project_dir, *(os.path.dirname(p) for p in src_paths)]
             inc_dirs += [
@@ -325,7 +338,16 @@ def formal_verify(
             ]
         inc_dirs = list(dict.fromkeys(inc_dirs))
 
-        script = _sby_script(src_paths, language, top_module, inc_dirs, defines)
+        try:
+            script = _sby_script(
+                src_paths,
+                language,
+                top_module,
+                inc_dirs,
+                [*sources.defines, *(defines or [])],
+            )
+        except ValueError as exc:
+            return err(INVALID_INPUT, str(exc))
         config = _sby_config(script, staged, mode, depth, ENGINES[engine], multiclock)
         sby_file = os.path.join(tmpdir, "design.sby")
         Path(sby_file).write_text(config, encoding="utf-8")

@@ -75,6 +75,7 @@ def _find_constraints(project_dir: str, target: str) -> str | None:
 
 
 _HEADER_EXTS = (".vh", ".svh", ".h", ".inc")
+_INCLUDE_RE = re.compile(rb'`include\b(?:[ \t]+"([^"\r\n]+)")?')
 
 
 def _header_files(include_dirs: list[str], src_paths: list[str]) -> list[str]:
@@ -100,7 +101,9 @@ def _header_files(include_dirs: list[str], src_paths: list[str]) -> list[str]:
     return headers
 
 
-def _inputs_digest(script: str, src_paths: list[str]) -> tuple[str, str]:
+def _inputs_digest(
+    script: str, src_paths: list[str], include_dirs: list[str]
+) -> tuple[str, str]:
     """Fingerprint the synthesis inputs: the yosys script plus every source.
 
     Used to decide whether a netlist in a persistent work_dir still matches the
@@ -111,6 +114,7 @@ def _inputs_digest(script: str, src_paths: list[str]) -> tuple[str, str]:
     """
     h = hashlib.sha256()
     h.update(script.encode("utf-8"))
+    fingerprinted = {os.path.abspath(path) for path in src_paths}
     issue = ""
     for path in sorted(src_paths):
         h.update(os.path.basename(path).encode("utf-8"))
@@ -125,6 +129,21 @@ def _inputs_digest(script: str, src_paths: list[str]) -> tuple[str, str]:
             # Yosys embeds initialized memory during synthesis. General HDL
             # can compute the filename, so the source digest is insufficient.
             issue = "HDL uses $readmemh or $readmemb; memory data can change"
+        for include in _INCLUDE_RE.finditer(data):
+            if include[1]:
+                name = os.fsdecode(include[1])
+                search_dirs = [os.path.dirname(path), *include_dirs, os.getcwd()]
+                candidates = {
+                    os.path.abspath(os.path.join(directory, name))
+                    for directory in search_dirs
+                }
+                existing = {p for p in candidates if os.path.isfile(p)}
+                if existing and existing <= fingerprinted:
+                    continue
+            # A computed filename or a header outside our scan can change
+            # independently of the files we hashed.
+            issue = "could not fingerprint all Verilog include files"
+            break
     return h.hexdigest(), issue
 
 
@@ -366,7 +385,7 @@ def place_and_route(
 
         stamp_path = netlist_json + ".inputs"
         digest, fingerprint_issue = _inputs_digest(
-            script, src_paths + _header_files(include_dirs, src_paths)
+            script, src_paths + _header_files(include_dirs, src_paths), include_dirs
         )
         reuse_skipped_reason = fingerprint_issue if reuse_netlist else ""
 

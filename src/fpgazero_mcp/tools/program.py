@@ -23,6 +23,7 @@ _DEFAULT_PROGRAMMER = {
 
 _ROUTED_EXTENSIONS = {".asc", ".config", ".fasm", ".json"}
 _BINARY_TARGETS = {"ice40", "ecp5", "nexus"}
+_XILINX_BIT_HEADER = bytes.fromhex("0009 0ff00ff00ff00ff000 0001 61")
 _ASCII_TEXT = re.compile(rb"[\t\r\n\x20-\x7e]+")
 _PACKING_REQUIRED = "Pack the routed nextpnr output into a programming bitstream first."
 
@@ -70,7 +71,11 @@ def program_fpga(
                 and _ASCII_TEXT.fullmatch(prefix)
             ):
                 return err(INVALID_INPUT, _PACKING_REQUIRED)
-            suffix = ".fs" if target == "gowin" else ".bin"
+            suffix = ".bin"
+            if target == "gowin":
+                suffix = ".fs"
+            elif target == "xilinx" and data.startswith(_XILINX_BIT_HEADER):
+                suffix = ".bit"
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as stream:
                 tmp_file = stream.name
                 stream.write(data)

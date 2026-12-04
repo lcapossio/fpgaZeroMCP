@@ -46,6 +46,30 @@ def _completed(cmd, stdout="", returncode=0):
     return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr="")
 
 
+def test_formal_filelist_options_and_caller_override(monkeypatch, scratch_dir) -> None:
+    from fpgazero_mcp.tools import formal
+
+    project = scratch_dir.resolve()
+    headers = project / "headers"
+    headers.mkdir()
+    (project / "top.v").write_text("module top; endmodule\n", encoding="utf-8")
+    (project / "files.f").write_text(
+        "+incdir+headers\n+define+CHECKS\n+define+WIDTH=4\ntop.v\n", encoding="utf-8"
+    )
+
+    def run(cmd, *, cwd, **_kwargs):
+        task = (Path(cwd) / "design.sby").read_text(encoding="utf-8")
+        assert f"-I{headers.as_posix()}" in task
+        assert "-DCHECKS" in task
+        assert "-DWIDTH=8" in task
+        assert "-DWIDTH=4" not in task
+        return _completed(cmd, stdout="SBY DONE (PASS, rc=0)\n")
+
+    monkeypatch.setattr(formal.proctree, "run_tree", run)
+    result = formal.formal_verify(project_dir=str(project), defines=["WIDTH=8"])
+    assert result["status"] == "PASS", result
+
+
 @pytest.mark.parametrize(
     ("directive", "message"),
     [
@@ -163,11 +187,18 @@ route_design completed successfully
 def test_vivado_relative_paths_resolve_from_child_cwd(monkeypatch, scratch_dir) -> None:
     from fpgazero_mcp.tools import vivado
 
+    scratch_dir = scratch_dir.resolve()
     monkeypatch.chdir(scratch_dir)
     project = scratch_dir / "project"
     project.mkdir()
     source = project / "top.v"
     source.write_text("module top; endmodule\n", encoding="utf-8")
+    headers = project / "include files"
+    headers.mkdir()
+    (project / "files.f").write_text(
+        "+incdir+include files\n+define+FIRST=1\n+define+SECOND\ntop.v\n",
+        encoding="utf-8",
+    )
     xdc = project / "clock.xdc"
     xdc.write_text("create_clock -period 10 [get_ports clk]\n", encoding="utf-8")
     monkeypatch.setattr(vivado.shutil, "which", lambda _cmd: "vivado")
@@ -177,6 +208,8 @@ def test_vivado_relative_paths_resolve_from_child_cwd(monkeypatch, scratch_dir) 
         script = (work / cmd[-1]).read_text(encoding="utf-8")
         assert f"read_verilog {vivado._tcl_path(str(source))}" in script
         assert f"read_xdc {vivado._tcl_path(str(xdc))}" in script
+        assert f"-include_dirs [list {vivado._tcl_path(str(headers))}]" in script
+        assert "-verilog_define {FIRST=1} -verilog_define SECOND" in script
         bitstream = scratch_dir / "build" / "out.bit"
         assert f"write_bitstream -force {vivado._tcl_path(str(bitstream))}" in script
         bitstream.write_bytes(b"bit")
@@ -274,7 +307,12 @@ def test_program_fpga_rejects_unpacked_output(
 
 @pytest.mark.parametrize(
     ("target", "suffix", "contents"),
-    [("ice40", ".bin", b"\xff\x00\x7e\xaa"), ("gowin", ".fs", b"// Gowin\n010101\n")],
+    [
+        ("ice40", ".bin", b"\xff\x00\x7e\xaa"),
+        ("gowin", ".fs", b"// Gowin\n010101\n"),
+        ("xilinx", ".bin", b"\xff\xff\xaa\x99\x55\x66"),
+        ("xilinx", ".bit", bytes.fromhex("00090ff00ff00ff00ff0000001610004")),
+    ],
 )
 def test_program_fpga_passes_packed_base64_to_programmer(
     monkeypatch, target, suffix, contents
@@ -453,18 +491,22 @@ def test_close_timing_preserves_the_best_attempts_bitstream(
 # --- netlist fingerprint covers headers --------------------------------------
 
 
+@pytest.mark.parametrize("header", ["defs.vh", "defs.v", "include/defs.inc"])
 def test_reuse_refuses_stale_netlist_after_header_edit(
-    monkeypatch, scratch_dir
+    monkeypatch, scratch_dir, header
 ) -> None:
     from fpgazero_mcp.tools import pnr as pnr_mod
 
     proj = scratch_dir / "proj"
     work = scratch_dir / "work"
     proj.mkdir()
+    (proj / "files.f").write_text("top.v\n", encoding="utf-8")
     (proj / "top.v").write_text(
-        '`include "defs.vh"\nmodule top(input clk); endmodule\n', encoding="utf-8"
+        f'`include "{header}"\nmodule top(input clk); endmodule\n', encoding="utf-8"
     )
-    (proj / "defs.vh").write_text("`define WIDTH 8\n", encoding="utf-8")
+    header_path = proj / header
+    header_path.parent.mkdir(parents=True, exist_ok=True)
+    header_path.write_text("`define WIDTH 8\n", encoding="utf-8")
 
     yosys_runs: list[int] = []
 
@@ -494,10 +536,13 @@ def test_reuse_refuses_stale_netlist_after_header_edit(
         )
 
     run()
-    assert run(reuse_netlist=True)["netlist_reused"] is True  # unchanged: reuse
-    (proj / "defs.vh").write_text("`define WIDTH 16\n", encoding="utf-8")
+    if header == "defs.vh":
+        assert run(reuse_netlist=True)["netlist_reused"] is True
+    header_path.write_text("`define WIDTH 16\n", encoding="utf-8")
     r = run(reuse_netlist=True)
     assert r["netlist_reused"] is False
+    if header != "defs.vh":
+        assert "could not fingerprint" in r["netlist_reuse_skipped"]
     assert len(yosys_runs) == 2
 
 
