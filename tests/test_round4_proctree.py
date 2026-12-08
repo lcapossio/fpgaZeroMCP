@@ -277,3 +277,89 @@ def test_terminate_tree_without_ps_falls_back_to_group(monkeypatch) -> None:
     )
     proctree.terminate_tree(proc)
     assert proc.poll() is not None
+
+
+# The descendant leaves the launcher's group with setsid(); on SIGTERM it
+# starts a child in its own group and exits. That child is linked to the
+# launcher by neither parentage nor group, only by the group seen earlier.
+_SPAWN_ON_TERM_AND_EXIT = """
+import os, signal, subprocess, sys, time
+os.setsid()
+def on_term(*_):
+    subprocess.Popen(
+        [sys.executable, "-c",
+         "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+         "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)",
+         sys.argv[1] + ".late"],
+    )
+    deadline = time.monotonic() + 30
+    while not os.path.exists(sys.argv[1] + ".late") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(str(os.getpid()))
+os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(120)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions and signals")
+def test_terminate_tree_kills_late_member_of_a_seen_group(
+    monkeypatch, scratch_dir
+) -> None:
+    monkeypatch.setattr(proctree, "_GRACE_S", 1.0)
+    pidfile = scratch_dir / "pid"
+    proc = proctree.popen(
+        [sys.executable, "-c", _LAUNCH_AND_STAY, _SPAWN_ON_TERM_AND_EXIT, str(pidfile)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+    )
+    first = _read_pid(pidfile)
+    late_file = Path(str(pidfile) + ".late")
+    late = None
+    try:
+        proctree.terminate_tree(proc)
+        assert _wait_for(late_file.exists, 10), "descendant never forked on SIGTERM"
+        late = int(late_file.read_text())
+        assert _wait_for(lambda: not _alive(late), 15), (
+            "child started during the grace period survived terminate_tree"
+        )
+    finally:
+        _kill(first)
+        if late is not None:
+            _kill(late)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job termination")
+def test_windows_terminate_runs_taskkill_before_the_job(monkeypatch) -> None:
+    """A child started before attach() is outside the job; taskkill /T, run
+    while the launcher is alive, is what reaches it."""
+    calls: list[str] = []
+
+    class FakeProc:
+        pid = 4242
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.returncode = 1
+            return 1
+
+        def kill(self):
+            pass
+
+    proc = FakeProc()
+    setattr(proc, proctree._JOB_ATTR, proctree._Job.__new__(proctree._Job))
+    getattr(proc, proctree._JOB_ATTR).handle = 1
+    monkeypatch.setattr(
+        proctree.subprocess, "run", lambda cmd, **_k: calls.append(cmd[0])
+    )
+    monkeypatch.setattr(
+        proctree, "_terminate_job", lambda _h: calls.append("job") or True
+    )
+    monkeypatch.setattr(proctree, "release", lambda _p: None)
+    proctree.terminate_tree(proc)
+    assert calls == ["taskkill", "job"]

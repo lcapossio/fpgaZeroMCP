@@ -101,8 +101,8 @@ written verbatim into the generated task file.
 A PASS in a bounded mode reports `proved: false` and says so in `summary`, so a
 client does not mistake "no counterexample in 20 cycles" for a proof.
 
-Trace files (`.vcd`, `.yw` witnesses, and the `.aiw` witnesses the aiger
-engines write in `live` mode) are copied out of the temporary workspace into
+Trace files (`.vcd`, `.yw` witnesses, and, for a run that did not pass, the
+`.aiw` witnesses the aiger engines write in `live` mode) are copied out of the temporary workspace into
 the data root (`<data root>/formal/<id>/`) before it is deleted, so
 `counterexample_trace` and `traces` are absolute paths that stay valid.
 
@@ -116,14 +116,18 @@ Each source searches **its own folder first**, then the shared list (explicit
 `include_dirs`, filelist `+incdir+`, the project root, the other source
 folders). Without that, flattening would let a header in a shared include
 directory shadow a same-named header beside the source that includes it.
+A header listed in a filelist (`.vh`, `.svh`, `.h`, `.inc`) is not staged with
+the sources, where Yosys would find it before any `-I`; its folder joins the
+end of the shared list instead.
 
 A Yosys script can't hold an `-I` path with whitespace (or `;`, `#`, `"`):
 Yosys splits on whitespace and keeps quotes in an option's value. Such a
 directory is linked into the workspace under a plain name (a directory
 junction on Windows, a symlink elsewhere) and passed relative to the folder
 sby runs Yosys in. The links are removed, never followed, before the workspace
-is deleted. If no link can be made, the directory is left out and the result
-carries a `warnings` entry naming it.
+is deleted. If no link can be made, the call fails with `invalid_input` before
+sby runs: leaving the directory out could let a lower-priority header of the
+same name change the verdict.
 
 On `timeout` the whole process tree is terminated: sby starts its solvers in
 separate process groups, which a plain subprocess timeout would leave running.

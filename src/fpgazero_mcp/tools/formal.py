@@ -65,6 +65,9 @@ _BOUNDED_MODES = ("bmc", "cover")
 # sby's live mode is only implemented by the aiger suprove engine.
 _LIVE_ENGINES = ("aiger-suprove",)
 
+# Include-only files: never compiled on their own.
+_HEADER_EXTS = (".vh", ".svh", ".h", ".inc")
+
 # "SBY 12:00:00 [design] DONE (PASS, rc=0)"
 _DONE_RE = re.compile(r"DONE \((PASS|FAIL|UNKNOWN|ERROR)[,)]")
 # "SBY 12:00:00 [design] engine_0: ##   Assert failed in top: top.sv:12.3-14.6 ($assert$..)"
@@ -251,12 +254,13 @@ def _keep_traces(tmpdir: str, parsed: dict) -> None:
     to the kept copy and parsed["traces"] lists all of them.
     """
     workdir = Path(tmpdir) / "design"  # sby names it after design.sby
-    # .aiw is the AIGER witness the aiger engines (live mode) write.
-    found = sorted(
-        p
-        for ext in ("*.vcd", "*.yw", "*.aiw")
-        for p in workdir.glob(f"engine_*/**/{ext}")
-    )
+    # .aiw is the AIGER witness the aiger engines (live mode) write. sby
+    # creates the file before the verdict is known, so on a PASS it holds no
+    # counterexample and is not published.
+    exts = ["*.vcd", "*.yw"]
+    if parsed.get("status") != "PASS":
+        exts.append("*.aiw")
+    found = sorted(p for ext in exts for p in workdir.glob(f"engine_*/**/{ext}"))
     if not found:
         return
     keep = data_root() / "formal" / uuid4().hex[:12]
@@ -348,7 +352,18 @@ def formal_verify(
         )
         if src_err:
             return err(INVALID_INPUT, src_err)
-        src_paths = sources.paths
+        # Headers are not compiled on their own: a filelist that lists one
+        # only says where it lives. Staging it flat would put it in Yosys's
+        # working directory, ahead of every -I, where it would shadow a
+        # source's own same-named header. Search its directory instead.
+        listed_header_dirs = list(
+            dict.fromkeys(
+                os.path.abspath(os.path.dirname(p))
+                for p in sources.paths
+                if p.lower().endswith(_HEADER_EXTS)
+            )
+        )
+        src_paths = [p for p in sources.paths if not p.lower().endswith(_HEADER_EXTS)]
 
         # sby copies [files] entries into its own workdir, so every source has to
         # be reachable by basename from the task file's directory. project_dir
@@ -412,11 +427,14 @@ def formal_verify(
             own_dirs = [[os.path.abspath(os.path.dirname(p))] for p in src_paths]
             inc_dirs.append(os.path.abspath(project_dir))
             inc_dirs.extend(d for (d,) in own_dirs)
+        inc_dirs.extend(listed_header_dirs)
         inc_dirs = list(dict.fromkeys(inc_dirs))
 
         # Directories the script line can't hold are passed through a link.
+        # One that can't be linked is an error, not a skipped directory:
+        # dropping it from the search order could let a lower-priority header
+        # of the same name win and change the verdict.
         aliases: dict[str, str | None] = {}
-        warnings: list[str] = []
 
         def script_dirs(dirs: list[str]) -> list[str]:
             out: list[str] = []
@@ -426,15 +444,14 @@ def formal_verify(
                     continue
                 if d not in aliases:
                     aliases[d] = _alias_dir(tmpdir, d, cleanup)
-                    if aliases[d] is None:
-                        warnings.append(
-                            f"Include directory '{d}' was not searched: its path "
-                            "can't be written in a Yosys script and no link to it "
-                            "could be created."
-                        )
                 alias = aliases[d]
-                if alias is not None:
-                    out.append(alias)
+                if alias is None:
+                    raise ValueError(
+                        f"Include directory '{d}' can't be written in a Yosys "
+                        "script and no link to it could be created. Move the "
+                        "project to a path without spaces."
+                    )
+                out.append(alias)
             return out
 
         try:
@@ -497,8 +514,6 @@ def formal_verify(
             "log_truncated": log_trunc,
             **parsed,
         }
-        if warnings:
-            result["warnings"] = warnings
 
         if status == "PASS":
             if mode == "prove":

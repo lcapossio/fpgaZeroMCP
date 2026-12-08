@@ -23,7 +23,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
 from fpgazero_mcp.paths import data_root
-from fpgazero_mcp.tools.proctree import attach, group_popen_kwargs, terminate_tree
+from fpgazero_mcp.tools.proctree import (
+    attach,
+    group_popen_kwargs,
+    release,
+    terminate_tree,
+)
 
 if TYPE_CHECKING:
     from fpgazero_mcp.tools.build_parser import BuildLogParser
@@ -338,18 +343,27 @@ def _hold_log_lock(log_file: Any) -> None:
             pass  # e.g. a filesystem without flock: cleanup is then unguarded
 
 
+# Without a working lock, a log is taken as abandoned only once it has been
+# quiet this long: a running build keeps writing to its log.
+_UNLOCKED_IDLE_S = 24 * 3600
+
+
 def _unlink_unless_locked(path: Path) -> bool:
     """Delete path unless a running build holds its lock. True if deleted."""
     if sys.platform != "win32":
         import fcntl
 
-        with open(path, "rb") as f:
+        # Opened for writing: NFS emulates flock with POSIX record locks, and
+        # an exclusive one needs a descriptor open for writing.
+        with open(path, "r+b") as f:
             try:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
             except OSError:
-                pass  # no flock support here; fall through to plain unlink
+                # No flock here, so no build could have locked it either.
+                if time.time() - os.fstat(f.fileno()).st_mtime < _UNLOCKED_IDLE_S:
+                    return False
             path.unlink()
             return True
     path.unlink()
@@ -457,6 +471,9 @@ class BuildManager:
                     record.end_time = time.time()
                     record.returncode = proc.returncode
                 self._active_logs.discard(log_path)
+                # Windows: free the Job Object. Anything the build left
+                # running is no longer ours to kill, so it is not killed.
+                release(proc)
 
         t = threading.Thread(target=_monitor, daemon=True)
         t.start()

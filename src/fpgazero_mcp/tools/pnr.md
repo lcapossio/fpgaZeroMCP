@@ -77,7 +77,7 @@ Use `list_boards` to see all presets. When a board has a `clock_mhz`, the timing
 | `package` | string | `""` | Package (not needed for nexus/gowin or with `board`) |
 | `constraints` | string | `""` | Pin constraints text. If empty, auto-detected from `project_dir`. |
 | `board` | string | `null` | Board preset (e.g. `"icebreaker"`) |
-| `nextpnr_args` | array | `null` | Extra nextpnr arguments (e.g. `["--seed", "42"]`). `--seed`, `-r` and `--randomize-seed` are refused when `seed` is also given (with `-r` nextpnr draws its own seed, so the reported one would be wrong). |
+| `nextpnr_args` | array | `null` | Extra nextpnr arguments (e.g. `["--seed", "42"]`). `--seed`, `-r` (also inside a group such as `-vr`) and `--randomize-seed` are refused when `seed` is also given (with `-r` nextpnr draws its own seed, so the reported one would be wrong). |
 | `work_dir` | string | `null` | Persistent working directory (see below) |
 | `timeout` | integer | `300` | Total timeout in seconds (clamped to 1-3600) |
 | `backend` | string | `"yosys"` | `yosys` or `litex` |
@@ -170,8 +170,12 @@ Builds that share a `work_dir` run one at a time, from synthesis through
 collecting the routed output, so a netlist, its input fingerprint and the
 routed file always belong to the same build. This holds across server
 processes too (an OS file lock on `.fpgazero-pnr.lock`, released if a process
-dies). A build waits up to its `timeout` for the directory, then fails with
-`error_code: "timeout"`. Use a separate `work_dir` per concurrent build.
+dies), and covers Vivado builds as well as nextpnr ones. Time spent waiting
+for the directory counts against the build's `timeout`: a build that waits
+its whole `timeout` fails with `error_code: "timeout"`, and one that gets the
+lock later has only the remaining time to run. If the lock file cannot be
+created at all, the build fails with a `timeout` error that names the cause.
+Use a separate `work_dir` per concurrent build.
 
 `reuse_netlist=True` skips synthesis only when the recorded fingerprint still
 matches: the Yosys script (including defines and include-dir order), each

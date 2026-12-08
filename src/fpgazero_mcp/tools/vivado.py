@@ -232,8 +232,10 @@ def _report_table(log: str, title: str) -> list[dict[str, str]]:
     start = log.rfind("| " + title)
     if start < 0:
         return []
-    lines = log[start:].splitlines()[1:40]
-    for i, line in enumerate(lines[:-1]):
+    # The table runs to its section boundary however many clocks it lists;
+    # only the header is expected within the first few lines.
+    lines = log[start:].splitlines()[1:]
+    for i, line in enumerate(lines[: min(12, len(lines) - 1)]):
         if line.startswith("Clock ") and lines[i + 1].lstrip().startswith("-----"):
             header, rule, body = line, lines[i + 1], lines[i + 2 :]
             break
@@ -310,27 +312,43 @@ def evaluate_target(timing: dict, target_mhz: float) -> None:
     if (timing.get("whs_ns") or 0) < 0:
         timing["meets_target"] = False
         return
+    clocks = timing.get("clocks") or {}
     fmax = timing.get("max_freq_mhz")
-    if fmax is not None:
-        timing["meets_target"] = fmax >= target_mhz
-        return
     per_clock = [
-        c["max_freq_mhz"]
-        for c in (timing.get("clocks") or {}).values()
-        if c.get("max_freq_mhz") is not None
+        c["max_freq_mhz"] for c in clocks.values() if c.get("max_freq_mhz") is not None
     ]
-    if per_clock and all(f >= target_mhz for f in per_clock):
-        timing["meets_target"] = True
+    verdict: bool | None
+    note = ""
+    if fmax is not None:
+        verdict = fmax >= target_mhz
+    elif per_clock and all(f >= target_mhz for f in per_clock):
+        verdict = True
     elif per_clock and not any(f >= target_mhz for f in per_clock):
-        timing["meets_target"] = False
+        verdict = False
     else:
-        timing["meets_target"] = None
-        timing["target_note"] = (
+        verdict = None
+        note = (
             f"target_mhz is ambiguous for {len(per_clock)} timed clocks; "
             "see timing.clocks for each clock's fmax"
             if per_clock
             else "no clock frequency could be derived from the timing report"
         )
+    # Per-clock fmax only covers paths within one clock. If the design's
+    # worst setup slack is worse than every intra-clock slack, a failing
+    # path lies elsewhere (between clocks, or another path group), and a
+    # per-clock "met" cannot be trusted.
+    wns = timing.get("wns_ns")
+    intra = [c["wns_ns"] for c in clocks.values() if "wns_ns" in c]
+    if verdict and clocks and wns is not None and wns < 0:
+        if not intra or wns < min(intra) - 1e-6:
+            verdict = None
+            note = (
+                f"a setup path outside the per-clock tables fails (WNS {wns} ns), "
+                "e.g. between clocks; per-clock fmax does not cover it"
+            )
+    timing["meets_target"] = verdict
+    if note:
+        timing["target_note"] = note
 
 
 def _parse_timing(log: str, clock_period_ns: float | None) -> dict:

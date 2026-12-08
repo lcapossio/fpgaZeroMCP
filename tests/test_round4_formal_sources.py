@@ -200,7 +200,9 @@ class TestFormalIncludeDirsWithSpaces:
         assert (proj / "inc dir" / "defs.vh").is_file()
         assert (proj / "local.vh").is_file()
 
-    def test_unlinkable_dir_is_reported(self, monkeypatch, scratch_dir) -> None:
+    def test_unlinkable_dir_is_an_error(self, monkeypatch, scratch_dir) -> None:
+        """Dropping a directory from the search order could let a
+        lower-priority header win, so sby must not run at all."""
         from fpgazero_mcp.tools import formal
 
         monkeypatch.setattr(formal, "_alias_dir", lambda *a: None)
@@ -210,9 +212,38 @@ class TestFormalIncludeDirsWithSpaces:
         cap: dict = {}
         _fake_sby(monkeypatch, _SBY_PASS, cap)
         r = formal.formal_verify(project_dir=str(proj), include_dirs=["inc dir"])
-        assert r["status"] == "PASS", r
-        assert any("inc dir" in w for w in r["warnings"])
-        assert "inc dir" not in cap["sby"]
+        assert r["error_code"] == "invalid_input", r
+        assert "inc dir" in r["error"]
+        assert "sby" not in cap
+
+
+def test_listed_header_does_not_shadow_a_sources_own_header(
+    monkeypatch, scratch_dir
+) -> None:
+    """A header listed in files.f must not be staged next to the sources,
+    where Yosys would find it before any -I directory."""
+    from fpgazero_mcp.tools.formal import formal_verify
+
+    proj = scratch_dir / "proj"
+    for d in ("rtl", "fallback"):
+        (proj / d).mkdir(parents=True)
+    (proj / "rtl" / "cfg.vh").write_text("`define LIMIT 3\n", encoding="utf-8")
+    (proj / "fallback" / "cfg.vh").write_text("`define LIMIT 15\n", encoding="utf-8")
+    (proj / "rtl" / "top.v").write_text(
+        '`include "cfg.vh"\nmodule top; endmodule\n', encoding="utf-8"
+    )
+    (proj / "files.f").write_text("fallback/cfg.vh\nrtl/top.v\n", encoding="utf-8")
+    cap: dict = {}
+    _fake_sby(monkeypatch, _SBY_PASS, cap)
+    r = formal_verify(project_dir=str(proj), top_module="top")
+    assert r["status"] == "PASS", r
+    assert "cfg.vh" not in cap["sby"].split("[files]")[1]
+
+    def real(p) -> str:
+        return os.path.normcase(os.path.realpath(p))
+
+    order = [real(d) for d in _read_lines(cap["sby"])["top.v"]]
+    assert order.index(real(proj / "rtl")) < order.index(real(proj / "fallback"))
 
 
 # --- 3. live-mode witnesses ---------------------------------------------------
@@ -233,6 +264,24 @@ def test_live_mode_aiw_witness_is_kept(monkeypatch, scratch_dir) -> None:
     assert r["status"] == "FAIL"
     kept = [Path(t) for t in r.get("traces", [])]
     assert any(t.suffix == ".aiw" and t.is_file() for t in kept), r
+
+
+def test_passing_run_does_not_publish_its_aiw(monkeypatch, scratch_dir) -> None:
+    """sby creates trace.aiw before the verdict; on PASS it is no witness."""
+    from fpgazero_mcp.tools.formal import formal_verify
+
+    def during(cwd: Path) -> None:
+        witness = cwd / "design" / "engine_0" / "trace.aiw"
+        witness.parent.mkdir(parents=True)
+        witness.write_text("0\n", encoding="utf-8")
+
+    monkeypatch.setenv("FPGAZERO_DATA_DIR", str(scratch_dir))
+    _fake_sby(monkeypatch, _SBY_PASS, {}, during)
+    r = formal_verify(
+        code="module top(input clk); endmodule\n", mode="live", engine="aiger-suprove"
+    )
+    assert r["status"] == "PASS", r
+    assert not r.get("traces"), r
 
 
 # --- 4. project directories with wildcard characters --------------------------

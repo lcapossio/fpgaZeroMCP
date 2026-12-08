@@ -384,6 +384,17 @@ def close_timing(
             )
 
     achieved = (best_summary.get("timing") or {}).get("max_freq_mhz")
+    # Several clocks have no single fmax: describe each instead.
+    per_clock_text = ", ".join(
+        f"{name} {c['max_freq_mhz']}"
+        for name, c in ((best_summary.get("timing") or {}).get("clocks") or {}).items()
+        if c.get("max_freq_mhz") is not None
+    )
+    achieved_text = (
+        f"{achieved} MHz"
+        if achieved is not None
+        else (f"{per_clock_text} MHz per clock" if per_clock_text else None)
+    )
     if achieved is not None:
         out["achieved_mhz"] = achieved
         if effective_target:
@@ -431,8 +442,8 @@ def close_timing(
             if value is not None:
                 spread.append(float(value))
         best_frequency = (
-            f"best was {achieved} MHz"
-            if achieved is not None
+            f"best was {achieved_text}"
+            if achieved_text
             else "no clock frequency could be estimated"
         )
         out["summary"] = (
@@ -447,8 +458,8 @@ def close_timing(
         )
     elif closed:
         out["summary"] = (
-            f"Closed {effective_target} MHz on attempt {best_summary['attempt']} "
-            f"at {achieved} MHz."
+            f"Closed {effective_target} MHz on attempt {best_summary['attempt']}"
+            + (f" at {achieved_text}." if achieved_text else ".")
         )
 
     return out

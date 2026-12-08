@@ -192,8 +192,8 @@ def attach(proc: subprocess.Popen) -> None:
 
     A process the child starts in the few milliseconds between Popen and
     AssignProcessToJobObject is not in the job (Popen cannot start the child
-    suspended); terminate_tree's taskkill fallback still covers that case
-    while the launcher is alive.
+    suspended); terminate_tree runs taskkill /T before terminating the job,
+    which covers that case while the launcher is alive.
     """
     if sys.platform != "win32":
         return
@@ -288,8 +288,13 @@ else:
                 return {}
             return {p: g for p, g in _tree(leader, table).items() if p not in own}
 
+        # Every group a descendant was seen in. A descendant can fork into
+        # its own group and exit during the grace period; its group (and the
+        # survivors in it) must still be found and killed.
+        known_groups: set[int] = {leader}
+
         def signal_all(targets: dict[int, int], sig: int) -> None:
-            groups = {leader} | {g for p, g in targets.items() if g == p}
+            groups = known_groups | {g for p, g in targets.items() if g == p}
             for g in groups - own:
                 try:
                     os.killpg(g, sig)
@@ -303,11 +308,12 @@ else:
 
         def alive(targets: dict[int, int]) -> bool:
             proc.poll()  # reap the leader so it doesn't linger as a zombie
-            try:
-                os.killpg(leader, 0)
-                return True
-            except (ProcessLookupError, PermissionError):
-                pass
+            for g in known_groups - own:
+                try:
+                    os.killpg(g, 0)
+                    return True
+                except (ProcessLookupError, PermissionError):
+                    pass
             for p in targets:
                 try:
                     os.kill(p, 0)
@@ -317,6 +323,7 @@ else:
             return False
 
         targets = collect()  # before any signal: the tree is still linked
+        known_groups.update(targets.values())
         signal_all(targets, signal.SIGTERM)
         if proc.poll() is None:
             try:
@@ -334,6 +341,17 @@ else:
             # first-pass pid only if it still has the same group (not reused).
             table = _ps_table() or {}
             late = {p: g for p, g in _tree(leader, table).items() if p not in own}
+            # Members of any group seen earlier, even if no longer linked to
+            # the leader by parentage (their parent exited and they were
+            # reparented).
+            late.update(
+                {
+                    p: g
+                    for p, (_pp, g) in table.items()
+                    if g in known_groups and p not in own
+                }
+            )
+            known_groups.update(late.values())
             kept = {p: g for p, g in targets.items() if p in table and table[p][1] == g}
             signal_all({**kept, **late}, signal.SIGKILL)
         if proc.poll() is None:
@@ -353,11 +371,16 @@ def terminate_tree(proc: subprocess.Popen) -> None:
     """
     if sys.platform == "win32":
         job = getattr(proc, _JOB_ATTR, None)
-        if not (isinstance(job, _Job) and _terminate_job(job.handle)):
+        # taskkill /T first, while the launcher is alive: it reaches a child
+        # started before attach() put the launcher in the job. The job then
+        # catches the rest, including descendants whose parent already exited.
+        if proc.poll() is None:
             subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                 capture_output=True,
             )
+        if isinstance(job, _Job):
+            _terminate_job(job.handle)
         try:
             proc.wait(timeout=_GRACE_S)
         except subprocess.TimeoutExpired:

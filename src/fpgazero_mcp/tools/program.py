@@ -22,6 +22,7 @@ _DEFAULT_PROGRAMMER = {
 }
 
 _ROUTED_EXTENSIONS = {".asc", ".config", ".fasm", ".json"}
+_TEXT_PROGRAMMING_EXTENSIONS = {".svf", ".jed"}
 _BINARY_TARGETS = {"ice40", "ecp5", "nexus"}
 _XILINX_BIT_HEADER = bytes.fromhex("0009 0ff00ff00ff00ff000 0001 61")
 _ASCII_TEXT = re.compile(rb"[\t\r\n\x20-\x7e]+")
@@ -103,7 +104,16 @@ def program_fpga(
                 return err(INVALID_INPUT, f"Cannot read bitstream file: {exc}")
             if not head:
                 return err(INVALID_INPUT, "The programming bitstream is empty.")
-            if _is_unpacked(head, target, prog):
+            # SVF and JEDEC files are text by design (ecppack --svf writes
+            # one, and openFPGALoader programs both), so only the routed-output
+            # signatures, not "is it text", can disqualify them.
+            if path.suffix.lower() in _TEXT_PROGRAMMING_EXTENSIONS and (
+                prog != "iceprog"
+            ):
+                unpacked = head.lstrip().startswith((b"{", b".comment", b".device"))
+            else:
+                unpacked = _is_unpacked(head, target, prog)
+            if unpacked:
                 return err(INVALID_INPUT, _PACKING_REQUIRED)
             file_path = bitstream_path
 

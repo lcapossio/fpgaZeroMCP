@@ -56,6 +56,8 @@ OUTPUT_EXT = {
 
 
 _RANDOM_SEED_ARGS = ("-r", "--randomize-seed")
+# nextpnr short options that take no value, so they can be grouped.
+_GROUPABLE_SHORT_FLAGS = frozenset("hvqrV")
 
 
 def has_nextpnr_seed_arg(args: list[str] | None) -> bool:
@@ -65,7 +67,16 @@ def has_nextpnr_seed_arg(args: list[str] | None) -> bool:
     seed supplied by the wrapper would be reported but never used.
     """
     return any(
-        arg == "--seed" or arg.startswith("--seed=") or arg in _RANDOM_SEED_ARGS
+        arg == "--seed"
+        or arg.startswith("--seed=")
+        or arg in _RANDOM_SEED_ARGS
+        # A group of nextpnr's flag-only short options, e.g. "-vr".
+        or (
+            len(arg) > 2
+            and arg[0] == "-"
+            and "r" in arg[1:]
+            and set(arg[1:]) <= _GROUPABLE_SHORT_FLAGS
+        )
         for arg in args or ()
     )
 
@@ -116,34 +127,41 @@ def _unlock_file(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def _work_dir_lock(work_dir: str, wait_s: float) -> Iterator[bool]:
-    """Hold exclusive use of work_dir; yields False if it stayed busy."""
+def _work_dir_lock(work_dir: str, wait_s: float) -> Iterator[str | None]:
+    """Hold exclusive use of work_dir.
+
+    Yields None once held, or the reason it could not be held.
+    """
     real = os.path.realpath(work_dir)
     key = os.path.normcase(real)
     with _work_dir_locks_guard:
         thread_lock = _work_dir_locks.setdefault(key, threading.Lock())
     deadline = time.monotonic() + max(wait_s, 0.0)
+    busy = (
+        f"work_dir is in use by another build; still busy after {max(wait_s, 0):.0f} "
+        "s. Use a separate work_dir per concurrent build."
+    )
     if not thread_lock.acquire(timeout=max(wait_s, 0.0)):
-        yield False
+        yield busy
         return
     try:
         try:
             fd = os.open(
                 os.path.join(real, _WORK_DIR_LOCK_NAME), os.O_RDWR | os.O_CREAT
             )
-        except OSError:
-            # An unwritable work_dir fails the build at its first write with
-            # a clearer error; the thread lock still serializes this process.
-            yield True
+        except OSError as exc:
+            # Without the file lock another server could build here at the
+            # same time, so do not proceed on the thread lock alone.
+            yield f"Could not lock work_dir ({_WORK_DIR_LOCK_NAME}): {exc}"
             return
         try:
             while not _try_lock_file(fd):
                 if time.monotonic() >= deadline:
-                    yield False
+                    yield busy
                     return
                 time.sleep(0.05)
             try:
-                yield True
+                yield None
             finally:
                 _unlock_file(fd)
         finally:
@@ -354,23 +372,50 @@ def place_and_route(
     if backend == "vivado" or target == "xilinx":
         from fpgazero_mcp.tools.vivado import vivado_place_and_route
 
-        result = vivado_place_and_route(
-            code=code,
-            top_module=top_module,
-            part=device,
-            constraints=constraints,
-            language=language,
-            files=files,
-            project_dir=project_dir,
-            work_dir=work_dir,
-            timeout=timeout,
-            return_bitstream_b64=return_bitstream_b64,
-            synth_directive=synth_directive,
-            place_directive=place_directive,
-            route_directive=route_directive,
-            phys_opt=phys_opt,
-            progress=progress,
+        vivado_lock: contextlib.AbstractContextManager[str | None] = (
+            contextlib.nullcontext()
         )
+        if work_dir:
+            # Same rule as nextpnr: one build per work_dir at a time.
+            path_err = validate_path_in_roots(work_dir, "work_dir")
+            if path_err:
+                return {
+                    "success": False,
+                    "error": path_err,
+                    "error_code": "path_security",
+                }
+            os.makedirs(work_dir, exist_ok=True)
+            vivado_lock = _work_dir_lock(work_dir, timeout)
+        vivado_deadline = time.monotonic() + timeout
+        with vivado_lock as lock_err:
+            if lock_err:
+                return {"success": False, "error": lock_err, "error_code": "timeout"}
+            # Waiting for the lock spends the same budget: the caller's
+            # timeout (and close_timing's per-attempt budget) is total.
+            remaining = vivado_deadline - time.monotonic()
+            if remaining < 1:
+                return {
+                    "success": False,
+                    "error": f"The {timeout} s timeout expired waiting for work_dir.",
+                    "error_code": "timeout",
+                }
+            result = vivado_place_and_route(
+                code=code,
+                top_module=top_module,
+                part=device,
+                constraints=constraints,
+                language=language,
+                files=files,
+                project_dir=project_dir,
+                work_dir=work_dir,
+                timeout=int(remaining),
+                return_bitstream_b64=return_bitstream_b64,
+                synth_directive=synth_directive,
+                place_directive=place_directive,
+                route_directive=route_directive,
+                phys_opt=phys_opt,
+                progress=progress,
+            )
         if board:
             result["board"] = board
         effective_target = target_mhz or (preset or {}).get("clock_mhz")
@@ -450,7 +495,7 @@ def place_and_route(
         os.makedirs(work_dir, exist_ok=True)
         persistent_dir = work_dir
 
-    def _run_in(tmpdir: str) -> dict:
+    def _run_in(tmpdir: str, deadline: float) -> dict:
         sources, err = resolve_source_inputs(code, files, project_dir, language, tmpdir)
         if err:
             return {"success": False, "error": err, "error_code": "invalid_input"}
@@ -491,7 +536,7 @@ def place_and_route(
         # ------------------------------------------------------------------
         import time as _time
 
-        deadline = _time.monotonic() + timeout
+        # deadline was set before any wait for the work_dir lock.
         synth_stdout = ""
         synth_stderr = ""
         netlist_reused = False
@@ -525,7 +570,14 @@ def place_and_route(
             netlist_reused = True
             report(0.1, "reusing netlist from work_dir, skipping synthesis")
         else:
-            synth_timeout = min(max(timeout // 3, 30), timeout)
+            remaining = deadline - _time.monotonic()
+            if remaining < 1:
+                return {
+                    "success": False,
+                    "error": f"The {timeout} s timeout expired waiting for work_dir.",
+                    "error_code": "timeout",
+                }
+            synth_timeout = int(min(max(timeout // 3, 30), remaining))
             report(0.1, "running yosys synthesis")
             if use_persistent:
                 try:
@@ -773,23 +825,19 @@ def place_and_route(
         report(1.0, "place and route complete")
         return result
 
+    # One budget for the whole call: time spent waiting for the work_dir
+    # counts against it, so close_timing's per-attempt budget holds.
+    deadline = time.monotonic() + timeout
     if use_persistent:
         # Hold the work_dir from synthesis through artifact collection, so
         # the netlist, its fingerprint and the routed output stay one set.
-        with _work_dir_lock(persistent_dir, timeout) as acquired:
-            if not acquired:
-                return {
-                    "success": False,
-                    "error": (
-                        f"work_dir is in use by another build; still busy after "
-                        f"{timeout} s. Use a separate work_dir per concurrent build."
-                    ),
-                    "error_code": "timeout",
-                }
-            return _run_in(persistent_dir)
+        with _work_dir_lock(persistent_dir, timeout) as lock_err:
+            if lock_err:
+                return {"success": False, "error": lock_err, "error_code": "timeout"}
+            return _run_in(persistent_dir, deadline)
     else:
         with temporary_workspace("pnr_") as tmpdir:
-            return _run_in(tmpdir)
+            return _run_in(tmpdir, deadline)
 
 
 def _build_cmd(

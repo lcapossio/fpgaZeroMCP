@@ -140,7 +140,13 @@ Deletes old logs first, then trims by size (oldest first). Logs of running
 builds are kept, including builds started by another fpgaZeroMCP server that
 shares the data dir (one server runs per MCP client). On POSIX a build holds an
 exclusive `flock` on its log for as long as it runs, and cleanup skips any log
-it cannot lock; on Windows an open log cannot be deleted in the first place.
+it cannot lock; on Windows an open log cannot be deleted in the first place. On
+a POSIX filesystem without `flock` support, cleanup only deletes a log that has
+not been written to for 24 hours.
+
+On Windows each build runs in a Job Object so `cancel_build` reaches its whole
+process tree. The job is released when the build exits, so a process the build
+deliberately left running is not killed later.
 
 ## File Locations
 

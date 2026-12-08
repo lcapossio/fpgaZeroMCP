@@ -125,8 +125,10 @@ def yosys_glob_conflict(paths: list[str]) -> str | None:
         if not _GLOB_CHARS.search(path):
             continue
         own = os.path.normcase(os.path.abspath(path))
+        # glob(3) also negates a set with '[^'; Python's glob only knows '[!'.
+        pattern = path.replace("[^", "[!")
         others = sorted(
-            m for m in glob.glob(path) if os.path.normcase(os.path.abspath(m)) != own
+            m for m in glob.glob(pattern) if os.path.normcase(os.path.abspath(m)) != own
         )
         if others:
             return (

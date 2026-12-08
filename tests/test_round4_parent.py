@@ -443,3 +443,133 @@ def test_constraint_discovery_does_not_match_a_sibling_project(scratch_dir) -> N
     assert _find_xdc(str(own)) is None
     (own / "mine.pcf").write_text("set_io clk 20\n", encoding="utf-8")
     assert _find_constraints(str(own), "ice40") == os.path.join(str(own), "mine.pcf")
+
+
+# --- work_dir lock: open failures and one shared budget -----------------------
+
+
+def test_work_dir_lock_open_failure_is_not_treated_as_held(
+    monkeypatch, scratch_dir
+) -> None:
+    import fpgazero_mcp.tools.pnr as pnr
+
+    real_open = os.open
+
+    def deny_lock_file(path, *args, **kwargs):
+        if str(path).endswith(pnr._WORK_DIR_LOCK_NAME):
+            raise PermissionError("denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(pnr.os, "open", deny_lock_file)
+    with pnr._work_dir_lock(str(scratch_dir), 1) as lock_err:
+        assert lock_err and "Could not lock work_dir" in lock_err
+
+
+def test_vivado_waits_for_work_dir_within_its_timeout(monkeypatch, scratch_dir) -> None:
+    """Lock wait and build share one budget; Vivado builds are serialized."""
+    import fpgazero_mcp.tools.pnr as pnr
+    import fpgazero_mcp.tools.vivado as vv
+
+    monkeypatch.setattr(vv.shutil, "which", lambda _cmd: "vivado")
+    budgets: list[float] = []
+
+    def fake_run(cmd, **kwargs):
+        budgets.append(kwargs["timeout"])
+        with open(os.path.join(os.path.dirname(cmd[-1]), "out.bit"), "wb") as f:
+            f.write(b"bit")
+        return subprocess.CompletedProcess(cmd, 0, stdout=ROUTED, stderr="")
+
+    monkeypatch.setattr(vv.proctree, "run_tree", fake_run)
+    held = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with pnr._work_dir_lock(str(scratch_dir), 5) as lock_err:
+            assert lock_err is None
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    try:
+        assert held.wait(5)
+        threading.Timer(2.0, release.set).start()
+        result = pnr.place_and_route(
+            code="module top; endmodule",
+            top_module="top",
+            target="xilinx",
+            device="xc7a35tcpg236-1",
+            work_dir=str(scratch_dir),
+            timeout=10,
+        )
+    finally:
+        release.set()
+        t.join(10)
+    assert result["success"], result
+    assert budgets and budgets[0] <= 8.5  # ~2 s of the 10 s went to waiting
+
+
+# --- follow-up review: build jobs, cleanup without flock, small guards --------
+
+
+def test_completed_build_releases_its_job(monkeypatch, scratch_dir) -> None:
+    from fpgazero_mcp.tools import build_manager as bm
+
+    monkeypatch.setenv("FPGAZERO_DATA_DIR", str(scratch_dir))
+    monkeypatch.setattr(bm, "_validate_build_cmd", lambda _cmd: None)
+    released = threading.Event()
+    monkeypatch.setattr(bm, "release", lambda _proc: released.set())
+    mgr = bm.BuildManager()
+    started = mgr.start([sys.executable, "-c", "pass"], work_dir=str(scratch_dir))
+    assert started["success"], started
+    assert released.wait(30), "the build's job was never released"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+def test_cleanup_without_flock_keeps_a_recent_log(monkeypatch, scratch_dir) -> None:
+    import errno
+    import fcntl
+    import time
+
+    from fpgazero_mcp.tools import build_manager as bm
+
+    def no_flock(_fd, _op):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_flock)
+    recent = scratch_dir / "recent.log"
+    old = scratch_dir / "old.log"
+    recent.write_text("running\n")
+    old.write_text("done\n")
+    stale = time.time() - bm._UNLOCKED_IDLE_S - 60
+    os.utime(old, (stale, stale))
+    assert bm._unlink_unless_locked(recent) is False
+    assert recent.exists()
+    assert bm._unlink_unless_locked(old) is True
+    assert not old.exists()
+
+
+def test_glob_guard_understands_caret_negation(scratch_dir) -> None:
+    from fpgazero_mcp.tools.sources import yosys_glob_conflict
+
+    (scratch_dir / "coreb.v").write_text("module b; endmodule\n")
+    listed = str(scratch_dir / "core[^a].v")
+    conflict = yosys_glob_conflict([listed])
+    assert conflict and "coreb.v" in conflict
+
+
+def test_grouped_short_flags_with_r_choose_the_seed() -> None:
+    from fpgazero_mcp.tools.pnr import has_nextpnr_seed_arg
+
+    assert has_nextpnr_seed_arg(["-vr"])
+    assert has_nextpnr_seed_arg(["-rq"])
+    assert not has_nextpnr_seed_arg(["-v"])
+    assert not has_nextpnr_seed_arg(["-qv"])
+    assert not has_nextpnr_seed_arg(["--router", "router2"])
+
+
+def test_generate_ip_rejects_a_keyword_instance_name(monkeypatch) -> None:
+    reg = _registry_with(monkeypatch, "uart")
+    out = reg.generate_ip("uart", instance_name="module")
+    assert out["error_code"] == "invalid_input"
+    assert "keyword" in out["error"]
