@@ -88,11 +88,16 @@ class TestFormalIncludePrecedence:
         r = formal_verify(project_dir=str(proj), top_module="top")
         assert r["status"] == "PASS", r
         dirs = _read_lines(cap["sby"])
-        assert Path(dirs["ma.v"][0]) == Path(os.path.abspath(proj / "a"))
-        assert Path(dirs["mb.v"][0]) == Path(os.path.abspath(proj / "b"))
-        fallback = Path(os.path.abspath(proj / "fallback"))
+        # Compare resolved paths: the temp dir is reached through a symlink
+        # on macOS (/var -> /private/var) and an 8.3 short name on Windows CI.
+        def real(p) -> str:
+            return os.path.normcase(os.path.realpath(p))
+
+        assert real(dirs["ma.v"][0]) == real(proj / "a")
+        assert real(dirs["mb.v"][0]) == real(proj / "b")
+        fallback = real(proj / "fallback")
         for name in ("ma.v", "mb.v"):
-            assert fallback in {Path(d) for d in dirs[name][1:]}
+            assert fallback in {real(d) for d in dirs[name][1:]}
 
     def test_sby_script_orders_own_dirs_before_shared(self) -> None:
         from fpgazero_mcp.tools.formal import _sby_script
