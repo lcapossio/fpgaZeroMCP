@@ -88,6 +88,7 @@ class TestFormalIncludePrecedence:
         r = formal_verify(project_dir=str(proj), top_module="top")
         assert r["status"] == "PASS", r
         dirs = _read_lines(cap["sby"])
+
         # Compare resolved paths: the temp dir is reached through a symlink
         # on macOS (/var -> /private/var) and an 8.3 short name on Windows CI.
         def real(p) -> str:
