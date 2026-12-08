@@ -26,6 +26,21 @@ _BINARY_TARGETS = {"ice40", "ecp5", "nexus"}
 _XILINX_BIT_HEADER = bytes.fromhex("0009 0ff00ff00ff00ff000 0001 61")
 _ASCII_TEXT = re.compile(rb"[\t\r\n\x20-\x7e]+")
 _PACKING_REQUIRED = "Pack the routed nextpnr output into a programming bitstream first."
+_SNIFF_BYTES = 4096
+
+
+def _is_unpacked(head: bytes, target: str, prog: str) -> bool:
+    """Whether the first bytes look like routed nextpnr output, not a bitstream.
+
+    The open targets that use binary bitstreams get plain text from nextpnr;
+    Gowin's routed output is JSON and its packed .fs is also text, so for
+    Gowin only JSON is rejected.
+    """
+    prefix = head.lstrip()
+    return prefix.startswith((b"{", b".comment", b".device")) or bool(
+        (target in _BINARY_TARGETS or prog == "iceprog")
+        and _ASCII_TEXT.fullmatch(prefix)
+    )
 
 
 def program_fpga(
@@ -62,14 +77,7 @@ def program_fpga(
                 return err(INVALID_INPUT, "Invalid base64 in bitstream_b64.")
             if not data:
                 return err(INVALID_INPUT, "The programming bitstream is empty.")
-            # Base64 omits the extension. The open targets that use binary
-            # bitstreams emit plain text from nextpnr; Gowin emits JSON and
-            # its packed .fs is also text, so only reject JSON for Gowin.
-            prefix = data[:4096].lstrip()
-            if prefix.startswith((b"{", b".comment", b".device")) or (
-                (target in _BINARY_TARGETS or prog == "iceprog")
-                and _ASCII_TEXT.fullmatch(prefix)
-            ):
+            if _is_unpacked(data[:_SNIFF_BYTES], target, prog):
                 return err(INVALID_INPUT, _PACKING_REQUIRED)
             suffix = ".bin"
             if target == "gowin":
@@ -85,6 +93,17 @@ def program_fpga(
             if not path.is_file():
                 return err(INVALID_INPUT, f"Bitstream file not found: {bitstream_path}")
             if path.suffix.lower() in _ROUTED_EXTENSIONS:
+                return err(INVALID_INPUT, _PACKING_REQUIRED)
+            # The suffix alone is not enough: routed text copied to a .bin
+            # name would otherwise reach the programmer.
+            try:
+                with open(path, "rb") as stream:
+                    head = stream.read(_SNIFF_BYTES)
+            except OSError as exc:
+                return err(INVALID_INPUT, f"Cannot read bitstream file: {exc}")
+            if not head:
+                return err(INVALID_INPUT, "The programming bitstream is empty.")
+            if _is_unpacked(head, target, prog):
                 return err(INVALID_INPUT, _PACKING_REQUIRED)
             file_path = bitstream_path
 

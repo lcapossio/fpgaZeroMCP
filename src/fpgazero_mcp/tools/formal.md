@@ -68,7 +68,10 @@ design.v
 
 sby stages `[files]` entries **by basename** into its own work directory, so
 sources are copied flat into the workspace and a duplicate basename across the
-design is rejected up front with `invalid_input`.
+design is rejected up front with `invalid_input`. So is a basename sby can't
+list (whitespace, or a leading `#` or `[`), and a wildcard name such as
+`core[0].v` that would also match another staged file (`core0.v`): Yosys
+expands file names as glob patterns.
 
 `engine` is a key into `ENGINES` rather than free text, because its value is
 written verbatim into the generated task file.
@@ -98,15 +101,29 @@ written verbatim into the generated task file.
 A PASS in a bounded mode reports `proved: false` and says so in `summary`, so a
 client does not mistake "no counterexample in 20 cycles" for a proof.
 
-Trace files (`.vcd`, and `.yw` witnesses) are copied out of the temporary
-workspace into the data root (`<data root>/formal/<id>/`) before it is deleted,
-so `counterexample_trace` and `traces` are absolute paths that stay valid.
+Trace files (`.vcd`, `.yw` witnesses, and the `.aiw` witnesses the aiger
+engines write in `live` mode) are copied out of the temporary workspace into
+the data root (`<data root>/formal/<id>/`) before it is deleted, so
+`counterexample_trace` and `traces` are absolute paths that stay valid.
 
 SymbiYosys uses its own working directory, so include directories are passed
 as absolute paths. Project filelists supply `+incdir+` and `+define+` options.
 Explicit `defines` override matching filelist macros. Relative `include_dirs`
-are resolved against `project_dir`, and the project root and source folders
-are added automatically when their names can be represented in the script.
+are resolved against `project_dir`, and for a project the root and every
+source folder are added automatically.
+
+Each source searches **its own folder first**, then the shared list (explicit
+`include_dirs`, filelist `+incdir+`, the project root, the other source
+folders). Without that, flattening would let a header in a shared include
+directory shadow a same-named header beside the source that includes it.
+
+A Yosys script can't hold an `-I` path with whitespace (or `;`, `#`, `"`):
+Yosys splits on whitespace and keeps quotes in an option's value. Such a
+directory is linked into the workspace under a plain name (a directory
+junction on Windows, a symlink elsewhere) and passed relative to the folder
+sby runs Yosys in. The links are removed, never followed, before the workspace
+is deleted. If no link can be made, the directory is left out and the result
+carries a `warnings` entry naming it.
 
 On `timeout` the whole process tree is terminated: sby starts its solvers in
 separate process groups, which a plain subprocess timeout would leave running.

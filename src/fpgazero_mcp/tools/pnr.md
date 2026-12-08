@@ -77,7 +77,7 @@ Use `list_boards` to see all presets. When a board has a `clock_mhz`, the timing
 | `package` | string | `""` | Package (not needed for nexus/gowin or with `board`) |
 | `constraints` | string | `""` | Pin constraints text. If empty, auto-detected from `project_dir`. |
 | `board` | string | `null` | Board preset (e.g. `"icebreaker"`) |
-| `nextpnr_args` | array | `null` | Extra nextpnr arguments (e.g. `["--seed", "42"]`) |
+| `nextpnr_args` | array | `null` | Extra nextpnr arguments (e.g. `["--seed", "42"]`). `--seed`, `-r` and `--randomize-seed` are refused when `seed` is also given (with `-r` nextpnr draws its own seed, so the reported one would be wrong). |
 | `work_dir` | string | `null` | Persistent working directory (see below) |
 | `timeout` | integer | `300` | Total timeout in seconds (clamped to 1-3600) |
 | `backend` | string | `"yosys"` | `yosys` or `litex` |
@@ -142,7 +142,7 @@ to `false`.
 2. **Synthesis** -- Yosys reads HDL (Verilog/SV/VHDL), runs `synth_<target>`, writes JSON netlist
 3. **Place and route** -- nextpnr reads the netlist, places and routes with constraints
 4. **Output parsing** -- Retains each clock's final reported frequency in `max_freq_mhz_by_clock`. The slowest reported clock sets `max_freq_mhz` for a single frequency target.
-5. **Routed output** -- Saves the output file and includes base64 on request.
+5. **Routed output** -- Saves the output file and includes base64 on request. Any routed file left in a reused `work_dir` is deleted before nextpnr runs, so `success`/`routed` only ever describe a file written by this run; if nextpnr exits 0 without writing one (e.g. `--version` in `nextpnr_args`) the result is `pnr_failed`.
 
 ## Timeout Budget
 
@@ -165,6 +165,21 @@ r2 = place_and_route(project_dir="~/my_fpga", top_module="top",
 ```
 
 Without `work_dir`, temp files are deleted after each run.
+
+Builds that share a `work_dir` run one at a time, from synthesis through
+collecting the routed output, so a netlist, its input fingerprint and the
+routed file always belong to the same build. This holds across server
+processes too (an OS file lock on `.fpgazero-pnr.lock`, released if a process
+dies). A build waits up to its `timeout` for the directory, then fails with
+`error_code: "timeout"`. Use a separate `work_dir` per concurrent build.
+
+`reuse_netlist=True` skips synthesis only when the recorded fingerprint still
+matches: the Yosys script (including defines and include-dir order), each
+source and header by resolved path and contents. Reuse is refused, with the
+reason in `netlist_reuse_skipped`, when any input mentions `$readmemh`/
+`$readmemb` (including through a `+define+`) or VHDL `textio`, since the
+memory files they read are not fingerprinted, or when an `` `include `` cannot
+be resolved to a fingerprinted header.
 
 ## Usage
 

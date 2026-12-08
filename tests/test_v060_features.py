@@ -195,6 +195,9 @@ class TestToolProgress:
                 m = re.search(r"-json (\S+)", script)
                 assert m
                 Path(m.group(1)).write_text('{"modules": {}}', encoding="utf-8")
+            elif "--asc" in cmd:
+                # Success requires routed output written by this nextpnr run.
+                Path(cmd[cmd.index("--asc") + 1]).write_text(".comment\n")
             return _completed(cmd)
 
         monkeypatch.setattr(pnr_mod.subprocess, "run", fake_run)

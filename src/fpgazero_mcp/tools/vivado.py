@@ -184,11 +184,28 @@ def _generate_tcl(
     return "\n".join(lines) + "\n"
 
 
+def _strip_xdc_comments(xdc: str) -> str:
+    """Drop XDC (Tcl) comments: whole-line `#` and trailing `;# ...`."""
+    kept: list[str] = []
+    for line in xdc.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        # Tcl only starts a comment where a command could start, so a
+        # trailing comment needs a preceding ';'. A '#' inside a command
+        # (e.g. a bus index in get_ports {d[#]}) is not a comment.
+        cut = re.search(r";\s*#", line)
+        kept.append(line[: cut.start()] if cut else line)
+    return "\n".join(kept)
+
+
 def _xdc_clock_period(xdc: str) -> float | None:
-    """Return the period of a single literal clock constraint, when available."""
-    active = "\n".join(
-        line for line in xdc.splitlines() if not line.lstrip().startswith("#")
-    )
+    """Return the period of a single literal clock constraint, when available.
+
+    Only a fallback: the clock tables in Vivado's own timing summary (see
+    _parse_clock_tables) describe the clocks actually implemented and are
+    preferred whenever the log has them.
+    """
+    active = _strip_xdc_comments(xdc)
     # A global timing summary cannot be converted to a frequency when its
     # worst slack could come from a clock with a different period.
     if len(_RE_XDC_CLOCK.findall(active)) != 1:
@@ -201,8 +218,127 @@ def _xdc_clock_period(xdc: str) -> float | None:
     return None
 
 
+_RE_TABLE_TOKEN = re.compile(r"\{[^}]*\}|\S+")
+
+
+def _report_table(log: str, title: str) -> list[dict[str, str]]:
+    """Rows of the last `| <title>` table of report_timing_summary.
+
+    Vivado aligns cells under a dashed rule, left-aligned in the Clock
+    Summary and right-aligned in the slack tables, and leaves a cell blank
+    when it has no value (a clock with no setup paths has no WNS). So each
+    token goes to the dashed column it overlaps, not to its ordinal position.
+    """
+    start = log.rfind("| " + title)
+    if start < 0:
+        return []
+    lines = log[start:].splitlines()[1:40]
+    for i, line in enumerate(lines[:-1]):
+        if line.startswith("Clock ") and lines[i + 1].lstrip().startswith("-----"):
+            header, rule, body = line, lines[i + 1], lines[i + 2 :]
+            break
+    else:
+        return []
+    spans = [(m.start(), m.end()) for m in re.finditer(r"-+", rule)]
+    names: list[str] = []
+    for s, e in spans:
+        names.append(header[s : max(e, s + 1)].strip() or f"col{len(names)}")
+    rows: list[dict[str, str]] = []
+    for line in body:
+        if not line.strip():
+            if rows:
+                break
+            continue
+        if line.startswith(("---", "| ")):
+            break
+        row: dict[str, str] = {}
+        for tok in _RE_TABLE_TOKEN.finditer(line):
+            ts, te = tok.span()
+            overlap = [max(0, min(te, e) - max(ts, s)) for s, e in spans]
+            best = max(range(len(spans)), key=lambda k: overlap[k])
+            if overlap[best] == 0:
+                # In a gap between rules: take the nearest column.
+                best = min(
+                    range(len(spans)),
+                    key=lambda k: min(abs(ts - spans[k][1]), abs(spans[k][0] - te)),
+                )
+            row[names[best]] = (row.get(names[best], "") + " " + tok.group()).strip()
+        rows.append(row)
+    return rows
+
+
+def _float_or_none(text: str | None) -> float | None:
+    try:
+        return float(text) if text else None
+    except ValueError:
+        return None
+
+
+def _parse_clock_tables(log: str) -> dict[str, dict]:
+    """Per-clock period and slack from the timing summary's clock tables."""
+    clocks: dict[str, dict] = {}
+    for row in _report_table(log, "Clock Summary"):
+        name = row.get("Clock")
+        period = _float_or_none(row.get("Period(ns)"))
+        if name and period:
+            clocks[name] = {"period_ns": period}
+    for row in _report_table(log, "Intra Clock Table"):
+        name = row.get("Clock")
+        if not name or name not in clocks:
+            continue
+        clk = clocks[name]
+        wns = _float_or_none(row.get("WNS(ns)"))
+        whs = _float_or_none(row.get("WHS(ns)"))
+        if wns is not None:
+            clk["wns_ns"] = wns
+            if clk["period_ns"] > wns:
+                clk["max_freq_mhz"] = round(1000.0 / (clk["period_ns"] - wns), 2)
+        if whs is not None:
+            clk["whs_ns"] = whs
+    return clocks
+
+
+def evaluate_target(timing: dict, target_mhz: float) -> None:
+    """Set timing["meets_target"]: True, False, or None when unknowable.
+
+    One timed clock: compare its fmax with the target. Several timed clocks:
+    the target names no clock, so it is met when every clock reaches it,
+    missed when none does, and unknown otherwise. A hold violation fails
+    at any frequency.
+    """
+    timing["target_mhz"] = target_mhz
+    if (timing.get("whs_ns") or 0) < 0:
+        timing["meets_target"] = False
+        return
+    fmax = timing.get("max_freq_mhz")
+    if fmax is not None:
+        timing["meets_target"] = fmax >= target_mhz
+        return
+    per_clock = [
+        c["max_freq_mhz"]
+        for c in (timing.get("clocks") or {}).values()
+        if c.get("max_freq_mhz") is not None
+    ]
+    if per_clock and all(f >= target_mhz for f in per_clock):
+        timing["meets_target"] = True
+    elif per_clock and not any(f >= target_mhz for f in per_clock):
+        timing["meets_target"] = False
+    else:
+        timing["meets_target"] = None
+        timing["target_note"] = (
+            f"target_mhz is ambiguous for {len(per_clock)} timed clocks; "
+            "see timing.clocks for each clock's fmax"
+            if per_clock
+            else "no clock frequency could be derived from the timing report"
+        )
+
+
 def _parse_timing(log: str, clock_period_ns: float | None) -> dict:
-    """Extract WNS/TNS/WHS/THS; derive fmax when the clock period is known."""
+    """Extract WNS/TNS/WHS/THS; derive fmax from the implemented clocks.
+
+    fmax comes from Vivado's per-clock tables when the log has them; the
+    single-clock XDC period is only a fallback for logs without them.
+    """
     timing: dict = {}
     m = _RE_TIMING_TABLE.search(log)
     if m:
@@ -219,9 +355,16 @@ def _parse_timing(log: str, clock_period_ns: float | None) -> dict:
             timing["tns_ns"] = float(tns_all[-1])
 
     wns = timing.get("wns_ns")
+    clocks = _parse_clock_tables(log)
+    if clocks:
+        timing["clocks"] = clocks
+    timed = [c for c in clocks.values() if "max_freq_mhz" in c]
     if wns is not None:
         timing["meets_timing"] = wns >= 0 and timing.get("whs_ns", 0) >= 0
-        if clock_period_ns and clock_period_ns > wns:
+        if len(timed) == 1:
+            timing["period_ns"] = timed[0]["period_ns"]
+            timing["max_freq_mhz"] = timed[0]["max_freq_mhz"]
+        elif not clocks and clock_period_ns and clock_period_ns > wns:
             timing["period_ns"] = clock_period_ns
             timing["max_freq_mhz"] = round(1000.0 / (clock_period_ns - wns), 2)
     return timing
@@ -241,7 +384,9 @@ def _find_xdc(project_dir: str) -> str | None:
     """Auto-detect a single .xdc constraint file in project_dir."""
     import glob as _glob
 
-    matches = _glob.glob(os.path.join(project_dir, "**/*.xdc"), recursive=True)
+    matches = _glob.glob(
+        os.path.join(_glob.escape(project_dir), "**/*.xdc"), recursive=True
+    )
     if not matches:
         return None
     # Prefer files in root over subdirectories, then shortest path

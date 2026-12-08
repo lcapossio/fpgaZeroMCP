@@ -613,7 +613,7 @@ class TestTclQuoting:
 
 
 @pytest.mark.parametrize(
-    "name", ["a;b.v", "a}.v", "a{.v", "a[b].v", "a$b.v", 'a".v', "a`.v", "a\nb.v"]
+    "name", ["a;b.v", "a}.v", "a{.v", "a$b.v", 'a".v', "a`.v", "a\nb.v"]
 )
 def test_validate_filename_rejects_script_metacharacters(name: str) -> None:
     from fpgazero_mcp.tools.sources import validate_filename
@@ -700,7 +700,10 @@ def test_non_scalar_request_id_does_not_kill_read_loop(monkeypatch) -> None:
     asyncio.run(Server("t").run())
     replies = [json.loads(x) for x in out.getvalue().splitlines()]
     assert {"jsonrpc": "2.0", "id": 2, "result": {}} in replies
-    assert {"jsonrpc": "2.0", "id": [1], "result": {}} in replies
+    # An array id is not a valid JSON-RPC request id: rejected, not echoed.
+    invalid = [r for r in replies if r.get("error")]
+    assert len(invalid) == 1 and invalid[0]["error"]["code"] == -32600
+    assert invalid[0]["id"] is None
 
 
 # --- process-tree termination (real processes, no mocks) ---------------------
@@ -858,7 +861,10 @@ class TestFormalFixes:
         flags = [t[2:] for t in read_line.split() if t.startswith("-I")]
         # abspath, not resolve(): the code doesn't expand symlinks (macOS
         # /var -> /private/var) or Windows short names (RUNNER~1).
-        assert Path(flags[0]) == Path(os.path.abspath(proj / "inc"))  # vs project
+        # top.v's own directory comes first, then the explicit dir (relative
+        # to the project).
+        assert Path(flags[0]) == Path(os.path.abspath(proj))
+        assert Path(flags[1]) == Path(os.path.abspath(proj / "inc"))
         assert Path(os.path.abspath(proj)) in {Path(f) for f in flags}  # header dir
         assert all(Path(f).is_absolute() for f in flags)
 

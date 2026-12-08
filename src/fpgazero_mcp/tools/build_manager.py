@@ -12,17 +12,18 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from stat import S_ISREG
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
 from fpgazero_mcp.paths import data_root
-from fpgazero_mcp.tools.proctree import group_popen_kwargs, terminate_tree
+from fpgazero_mcp.tools.proctree import attach, group_popen_kwargs, terminate_tree
 
 if TYPE_CHECKING:
     from fpgazero_mcp.tools.build_parser import BuildLogParser
@@ -146,10 +147,13 @@ class BuildRecord:
                     # Land on the start of the next full line; starting one
                     # byte early keeps a line that begins exactly at resume.
                     f.seek(resume - 1)
-                    f.readline()
+                    skipped_to = f.readline()
                     self._parse_skipped += f.tell() - self._parse_offset
                     self._parse_offset = f.tell()
-                    self._parse_drop_to_eol = False
+                    # readline() stops at EOF without a newline when the
+                    # writer is mid-line: the rest of that line arrives later
+                    # and must be dropped, not parsed as a line of its own.
+                    self._parse_drop_to_eol = not skipped_to.endswith(b"\n")
             f.seek(self._parse_offset)
             while True:
                 chunk = f.read(self._PARSE_CHUNK_BYTES)
@@ -319,6 +323,39 @@ def _validate_work_dir(work_dir: str | None) -> str | None:
 _terminate_tree = terminate_tree
 
 
+# Several MCP servers (one per client) share the data root, and each only
+# knows its own running builds. A build therefore holds an exclusive flock on
+# its log: the build process inherits the descriptor, so the lock lasts as
+# long as the build (and any child still holding the log) runs, whichever
+# server started it. On Windows an open file cannot be deleted anyway.
+def _hold_log_lock(log_file: Any) -> None:
+    if sys.platform != "win32":
+        import fcntl
+
+        try:
+            fcntl.flock(log_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            pass  # e.g. a filesystem without flock: cleanup is then unguarded
+
+
+def _unlink_unless_locked(path: Path) -> bool:
+    """Delete path unless a running build holds its lock. True if deleted."""
+    if sys.platform != "win32":
+        import fcntl
+
+        with open(path, "rb") as f:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            except OSError:
+                pass  # no flock support here; fall through to plain unlink
+            path.unlink()
+            return True
+    path.unlink()
+    return True
+
+
 class BuildManager:
     """Manages background builds with log capture and status queries."""
 
@@ -377,6 +414,7 @@ class BuildManager:
 
             try:
                 with log_file:
+                    _hold_log_lock(log_file)
                     proc = subprocess.Popen(
                         run_cmd,
                         stdin=subprocess.DEVNULL,
@@ -386,6 +424,7 @@ class BuildManager:
                         env=proc_env,
                         **popen_kwargs,
                     )
+                    attach(proc)  # Windows: Job Object, so cancel reaches the tree
             except FileNotFoundError:
                 return {
                     "success": False,
@@ -554,7 +593,8 @@ class BuildManager:
             if path in protected:
                 continue
             try:
-                path.unlink()
+                if not _unlink_unless_locked(path):
+                    continue  # a build in another server is still writing it
             except OSError:
                 continue
             total -= stat.st_size

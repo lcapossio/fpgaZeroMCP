@@ -6,6 +6,9 @@ import asyncio
 import functools
 import json
 import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from fpgazero_mcp import __version__
 from fpgazero_mcp.mcp_lite import CallToolResult, Server, TextContent, Tool
@@ -43,6 +46,21 @@ def _builds():
     from fpgazero_mcp.tools.build_manager import BuildManager
 
     return BuildManager()
+
+
+@functools.cache
+def _control_pool() -> ThreadPoolExecutor:
+    # Build control (start/status/list/cancel) runs on its own small pool:
+    # asyncio's default pool can be filled by long synthesize/place_and_route
+    # calls, and cancel_build must not queue behind the work it is cancelling.
+    return ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-control")
+
+
+async def _control(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _control_pool(), functools.partial(func, *args, **kwargs)
+    )
 
 
 _MAX_TIMEOUT = 3600  # 1 hour hard cap
@@ -1309,23 +1327,23 @@ async def handle_call_tool(name: str, arguments: dict) -> CallToolResult:
                     progress=_tool_progress,
                 )
             case "start_build":
-                result = await asyncio.to_thread(
+                result = await _control(
                     _builds().start,
                     cmd=arguments["cmd"],
                     label=arguments.get("label", ""),
                     work_dir=arguments.get("work_dir"),
                 )
             case "build_status":
-                result = await asyncio.to_thread(
+                result = await _control(
                     _builds().status,
                     build_id=arguments["build_id"],
                     tail_lines=arguments.get("tail_lines", 30),
                     parse=arguments.get("parse", True),
                 )
             case "list_builds":
-                result = await asyncio.to_thread(_builds().list_builds)
+                result = await _control(_builds().list_builds)
             case "cancel_build":
-                result = await asyncio.to_thread(
+                result = await _control(
                     _builds().cancel, build_id=arguments["build_id"]
                 )
             case "check_tools":

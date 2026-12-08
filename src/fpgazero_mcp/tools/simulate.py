@@ -359,7 +359,7 @@ def _collect_waveforms(tmpdir: str, include_vcd: bool = False) -> dict:
     structured summary suffices.
     """
     extras: dict = {}
-    vcd_files = glob.glob(os.path.join(tmpdir, "*.vcd"))
+    vcd_files = glob.glob(os.path.join(glob.escape(tmpdir), "*.vcd"))
     if vcd_files:
         vcd_path = vcd_files[0]
         size = os.path.getsize(vcd_path)

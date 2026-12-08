@@ -11,10 +11,13 @@ trace, so a client does not have to parse sby's console output.
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import shutil
 import subprocess
+import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
@@ -83,12 +86,19 @@ def _sby_script(
     top_module: str,
     include_dirs: list[str] | None = None,
     defines: list[str] | None = None,
+    source_include_dirs: list[list[str]] | None = None,
 ) -> str:
     """Build the [script] section body.
 
     This is deliberately not `yosys_read_cmds`: formal verification needs
     `read -formal`, which keeps assert/assume/cover cells and $anyconst/$anyseq
     rather than discarding them the way the synthesis frontend does.
+
+    source_include_dirs, parallel to src_paths, gives directories searched
+    before include_dirs for that one source: its original directory. The
+    sources are staged flat, so without it a header next to one source could
+    be shadowed by a same-named header in a shared include directory (Yosys
+    takes the first -I directory that has the file).
     """
     names = [os.path.basename(p) for p in src_paths]
     if language == "vhdl":
@@ -96,26 +106,66 @@ def _sby_script(
         files = " ".join(names)
         return f"ghdl --std=08 {files} -e {top_module.lower()}\nprep -top {top_module.lower()}\n"
 
-    flags = ["-formal"]
-    if language == "systemverilog":
-        flags.append("-sv")
-    for directory in include_dirs or []:
+    def script_dir(directory: str) -> str:
         if _UNSAFE_SCRIPT_ARG.search(directory):
             raise ValueError(
                 f"Unsupported characters in formal include path: {directory!r}"
             )
-        flags.append(f"-I{directory.replace(chr(92), '/')}")
+        return directory.replace(chr(92), "/")
+
+    base_flags = ["-formal"]
+    if language == "systemverilog":
+        base_flags.append("-sv")
+    shared = [script_dir(d) for d in include_dirs or []]
     macros: dict[str, str] = {}
     for define in defines or []:
         if _UNSAFE_SCRIPT_ARG.search(define):
             raise ValueError(f"Unsupported characters in formal definition: {define!r}")
         macros[define.partition("=")[0]] = define
-    flags.extend(f"-D{define}" for define in macros.values())
-    flag_str = " ".join(flags)
+    define_flags = [f"-D{define}" for define in macros.values()]
 
-    lines = [f"read {flag_str} {n}" for n in names]
+    lines = []
+    for i, name in enumerate(names):
+        own = source_include_dirs[i] if source_include_dirs else []
+        dirs = dict.fromkeys([*(script_dir(d) for d in own), *shared])
+        flags = [*base_flags, *(f"-I{d}" for d in dirs), *define_flags]
+        lines.append(f"read {' '.join(flags)} {name}")
     lines.append(f"prep -top {top_module}")
     return "\n".join(lines) + "\n"
+
+
+# Include directories are absolute -I paths in the script, which Yosys splits
+# on whitespace without honouring quotes on an option's value. One whose path
+# can't be written there (a space in a user name, say) is linked into the
+# workspace under a plain name instead, and passed relative to the directory
+# sby runs Yosys in, <workspace>/design/src.
+_ALIAS_PREFIX = "_fz_inc"
+
+
+def _alias_dir(tmpdir: str, target: str, cleanup: ExitStack) -> str | None:
+    """Link a workspace entry to target; return its -I path for sby's Yosys.
+
+    Windows uses a directory junction (no privilege needed), elsewhere a
+    symlink. The link is removed (never followed) before the workspace is.
+    Returns None if no link could be made.
+    """
+    index = 0
+    while os.path.lexists(os.path.join(tmpdir, f"{_ALIAS_PREFIX}{index}")):
+        index += 1
+    name = f"{_ALIAS_PREFIX}{index}"
+    link = os.path.join(tmpdir, name)
+    try:
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(target, link)
+            cleanup.callback(os.rmdir, link)  # removes the junction only
+        else:
+            os.symlink(target, link, target_is_directory=True)
+            cleanup.callback(os.unlink, link)
+    except OSError:
+        return None
+    return f"../../{name}"
 
 
 def _sby_config(
@@ -201,8 +251,11 @@ def _keep_traces(tmpdir: str, parsed: dict) -> None:
     to the kept copy and parsed["traces"] lists all of them.
     """
     workdir = Path(tmpdir) / "design"  # sby names it after design.sby
+    # .aiw is the AIGER witness the aiger engines (live mode) write.
     found = sorted(
-        p for ext in ("*.vcd", "*.yw") for p in workdir.glob(f"engine_*/**/{ext}")
+        p
+        for ext in ("*.vcd", "*.yw", "*.aiw")
+        for p in workdir.glob(f"engine_*/**/{ext}")
     )
     if not found:
         return
@@ -287,7 +340,9 @@ def formal_verify(
 
     report(0.05, "Resolving sources")
 
-    with temporary_workspace("formal_") as tmpdir:
+    # The ExitStack is inside the workspace, so include-directory links made
+    # in it are removed before the workspace is deleted.
+    with temporary_workspace("formal_") as tmpdir, ExitStack() as cleanup:
         sources, src_err = resolve_source_inputs(
             code, files, project_dir, language, tmpdir
         )
@@ -308,6 +363,14 @@ def formal_verify(
                     f"Duplicate source basename '{name}'. sby stages sources by "
                     "basename, so file names must be unique across the design.",
                 )
+            # sby splits [files] lines on whitespace and treats '#' as a
+            # comment and '[' as a section header.
+            if any(c.isspace() for c in name) or name.startswith(("#", "[")):
+                return err(
+                    INVALID_INPUT,
+                    f"Source file name '{name}' can't be staged for sby: names "
+                    "must not contain whitespace or start with '#' or '['.",
+                )
             seen.add(name)
             dest = os.path.join(tmpdir, name)
             if os.path.abspath(dest) != os.path.abspath(path):
@@ -317,34 +380,71 @@ def formal_verify(
                     return err(INTERNAL_ERROR, f"Could not stage '{path}': {exc}")
             staged.append(name)
 
+        # Flattening puts every source in one directory, where Yosys expands
+        # file names as glob patterns: 'core[0].v' would read a staged
+        # 'core0.v' instead.
+        for name in staged:
+            if any(c in name for c in "*?["):
+                clash = [
+                    o for o in staged if o != name and fnmatch.fnmatchcase(o, name)
+                ]
+                if clash:
+                    return err(
+                        INVALID_INPUT,
+                        f"Source file name '{name}' is a wildcard pattern that "
+                        f"also matches '{clash[0]}', and Yosys expands file "
+                        "names as patterns. Rename one of them.",
+                    )
+
         # sby runs yosys on its own copies of the sources, in its workdir, so
         # `include lookups must use absolute directories: the ones given
         # (relative to project_dir), and for a project the root and each
-        # source's directory, where its headers sit. The script line is
-        # space-separated, so directories added automatically are skipped
-        # when they contain whitespace rather than breaking the read.
+        # source's directory, where its headers sit. Each source searches its
+        # own directory first, as it would unstaged.
         base = project_dir or os.getcwd()
         inc_dirs = [
             os.path.abspath(d if os.path.isabs(d) else os.path.join(base, d))
             for d in include_dirs or []
         ]
         inc_dirs.extend(sources.include_dirs)
+        own_dirs: list[list[str]] = [[] for _ in src_paths]
         if project_dir:
-            auto = [project_dir, *(os.path.dirname(p) for p in src_paths)]
-            inc_dirs += [
-                a
-                for a in (os.path.abspath(d) for d in auto)
-                if not any(c.isspace() for c in a)
-            ]
+            own_dirs = [[os.path.abspath(os.path.dirname(p))] for p in src_paths]
+            inc_dirs.append(os.path.abspath(project_dir))
+            inc_dirs.extend(d for (d,) in own_dirs)
         inc_dirs = list(dict.fromkeys(inc_dirs))
+
+        # Directories the script line can't hold are passed through a link.
+        aliases: dict[str, str | None] = {}
+        warnings: list[str] = []
+
+        def script_dirs(dirs: list[str]) -> list[str]:
+            out: list[str] = []
+            for d in dirs:
+                if not _UNSAFE_SCRIPT_ARG.search(d):
+                    out.append(d)
+                    continue
+                if d not in aliases:
+                    aliases[d] = _alias_dir(tmpdir, d, cleanup)
+                    if aliases[d] is None:
+                        warnings.append(
+                            f"Include directory '{d}' was not searched: its path "
+                            "can't be written in a Yosys script and no link to it "
+                            "could be created."
+                        )
+                alias = aliases[d]
+                if alias is not None:
+                    out.append(alias)
+            return out
 
         try:
             script = _sby_script(
                 src_paths,
                 language,
                 top_module,
-                inc_dirs,
+                script_dirs(inc_dirs),
                 [*sources.defines, *(defines or [])],
+                [script_dirs(own) for own in own_dirs],
             )
         except ValueError as exc:
             return err(INVALID_INPUT, str(exc))
@@ -397,6 +497,8 @@ def formal_verify(
             "log_truncated": log_trunc,
             **parsed,
         }
+        if warnings:
+            result["warnings"] = warnings
 
         if status == "PASS":
             if mode == "prove":

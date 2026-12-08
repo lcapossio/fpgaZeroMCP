@@ -159,7 +159,8 @@ def close_timing(
     timeout: seconds *per attempt*, not for the whole sweep.
 
     Returns a dict where "success" means at least one attempt routed, and
-    "closed" means the target was met (None when no target was known). An
+    "closed" means the target was met: True, False, or None when no target
+    was known or no routed attempt's report could establish it. An
     attempt that routes but misses timing is a result, not a failure: its
     output is still returned. Open targets require packing before programming.
     """
@@ -184,7 +185,9 @@ def close_timing(
     if not is_vivado and has_nextpnr_seed_arg(nextpnr_args):
         return err(
             INVALID_INPUT,
-            "Use seeds to choose sweep seeds. Remove --seed from nextpnr_args.",
+            "Use seeds to choose sweep seeds. Remove --seed, -r and "
+            "--randomize-seed from nextpnr_args: the sweep sets each attempt's "
+            "seed, and a randomized one could not be reproduced.",
         )
 
     effective_target = target_mhz
@@ -345,6 +348,15 @@ def close_timing(
     best_result = results[best_idx]
     best_summary = attempts[best_idx]
     routed_any = any(a["routed"] for a in attempts)
+    # A routed attempt whose report cannot say whether the target was met
+    # (several clocks, or no derivable frequency) leaves the verdict open:
+    # report None rather than a definite miss.
+    verdict_unknown = not closed and any(
+        a["routed"] and a.get("meets_target") is None for a in attempts
+    )
+    closed_verdict: bool | None = closed
+    if not effective_target or verdict_unknown:
+        closed_verdict = None
 
     out: dict = {
         "success": routed_any,
@@ -358,7 +370,7 @@ def close_timing(
         "attempts": attempts,
         "best_attempt": best_summary["attempt"],
         "best": {k: v for k, v in best_summary.items() if k != "attempt"},
-        "closed": closed if effective_target else None,
+        "closed": closed_verdict,
     }
     if effective_target:
         out["target_mhz"] = effective_target
@@ -399,6 +411,19 @@ def close_timing(
     if not routed_any:
         out["error"] = best_result.get("error", "No attempt completed place-and-route.")
         out["error_code"] = best_result.get("error_code", "pnr_failed")
+    elif effective_target and verdict_unknown:
+        note = next(
+            (
+                a["timing"].get("target_note")
+                for a in attempts
+                if a["routed"] and a["timing"].get("target_note")
+            ),
+            "the timing report did not establish a frequency",
+        )
+        out["summary"] = (
+            f"Could not tell whether {effective_target} MHz was met: {note}. "
+            "Check the per-attempt timing (slack and per-clock fmax)."
+        )
     elif effective_target and not closed:
         spread: list[float] = []
         for a in attempts:

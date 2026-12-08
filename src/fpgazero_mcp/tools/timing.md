@@ -76,9 +76,12 @@ writes a bitstream.
 This is why `success` and `closed` are separate:
 
 - `success` — at least one attempt routed
-- `closed` — a routed attempt met the target (`None` when no target was known).
-  An attempt that logged a passing fmax but failed to route does not count,
-  and does not stop the sweep.
+- `closed` — a routed attempt met the target. `None` when no target was known,
+  or when no routed attempt met it and at least one could not say either way
+  (no derivable frequency, or a Vivado design with several clocks whose fmax
+  straddle the target). The `summary` then says the verdict is unknown rather
+  than reporting a miss. An attempt that logged a passing fmax but failed to
+  route does not count, and does not stop the sweep.
 
 A design that routes at 46 MHz against a 48 MHz target is `success: True,
 closed: False`. The response still includes its output artifact. When
@@ -95,9 +98,15 @@ completed (`route_design completed successfully`), whether or not
 ## Best-attempt selection
 
 A routed attempt that meets the target takes priority. Nextpnr compares the
-slowest clock's final reported frequency. Vivado estimates frequency from an
-unambiguous literal XDC clock period, uses worst negative slack as a fallback,
-and treats negative hold slack as a timing failure.
+slowest clock's final reported frequency. Vivado reads each implemented
+clock's period and setup slack from the timing summary's Clock Summary and
+Intra Clock Table (`timing.clocks`, with a per-clock `max_freq_mhz`). One timed
+clock gives the attempt's `max_freq_mhz`; with several, the target counts as met
+when every clock reaches it, missed when none does, and unknown otherwise
+(`meets_target: None`, explained in `timing.target_note`). A single literal XDC
+clock period is only a fallback for logs without those tables. Worst negative
+slack ranks attempts that have no frequency, and negative hold slack is a timing
+failure at any frequency.
 
 ## Budget guard
 

@@ -689,6 +689,13 @@ class TestPnrSeedArgs:
                     if tok.endswith("netlist.json"):
                         Path(tok).write_text("{}", encoding="utf-8")
                 return _P(0, "")
+            if "--asc" in cmd:
+                # Write this run's routed output, so success depends on a
+                # file produced by this invocation (not a stale one).
+                netlist = Path(cmd[cmd.index("--json") + 1]).read_text(encoding="utf-8")
+                Path(cmd[cmd.index("--asc") + 1]).write_text(
+                    f".comment routed {len(captured)} {netlist}\n", encoding="utf-8"
+                )
             return _P(0, pnr_log)
 
         return fake_run
@@ -742,6 +749,10 @@ class TestPnrSeedArgs:
         assert result["success"], result
         assert result["netlist_reused"] is True
         assert [command[0] for command in captured] == ["nextpnr-ice40"]
+        # The reported artifact is the one this nextpnr call wrote.
+        assert result["routed"] is True
+        routed = Path(result["bitstream_path"]).read_text(encoding="utf-8")
+        assert routed == ".comment routed 1 {}\n"
 
     def test_external_memory_data_forces_resynthesis(
         self, monkeypatch, scratch_dir

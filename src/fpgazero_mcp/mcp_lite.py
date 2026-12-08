@@ -330,13 +330,20 @@ class Server:
         if not isinstance(message, dict):
             return True, self._make_error(None, -32600, "Invalid Request")
         method = message.get("method")
+        msg_id = message.get("id")
         if not isinstance(method, str):
             if "result" in message or "error" in message:
                 return True, None  # a response; this server sends no requests
-            msg_id = message.get("id")
-            if not isinstance(msg_id, (str, int)):
-                msg_id = None
-            return True, self._make_error(msg_id, -32600, "Invalid Request")
+            return True, self._make_error(
+                msg_id if _valid_id(msg_id) else None, -32600, "Invalid Request"
+            )
+        # A null or absent id is a notification; any other id must be a
+        # string or integer (MCP forbids null ids on requests, and a boolean
+        # id would alias an integer one: True == 1 as a dict key).
+        if msg_id is not None and not _valid_id(msg_id):
+            return True, self._make_error(
+                None, -32600, "Invalid Request: id must be a string or integer"
+            )
         if method == "notifications/cancelled":
             params = message.get("params")
             if isinstance(params, dict):
@@ -346,11 +353,11 @@ class Server:
 
     def _track(self, msg_id: object, task: asyncio.Future) -> None:
         """Register a request's task so notifications/cancelled can find it."""
-        # JSON-RPC ids are strings or integers. Anything else (e.g. a list)
-        # is unhashable and would raise here, killing the read loop; such a
-        # request still gets its response, it just can't be cancelled.
-        if not isinstance(msg_id, (str, int)):
+        # _screen already rejected other id types; notifications (no id)
+        # are simply not tracked.
+        if not _valid_id(msg_id):
             return
+        assert isinstance(msg_id, (str, int))
         self._inflight[msg_id] = task
 
         def _untrack(_task: asyncio.Future) -> None:
@@ -368,8 +375,9 @@ class Server:
         A subprocess already started by the tool keeps running to completion
         in its worker thread; only the response is abandoned.
         """
-        if not isinstance(request_id, (str, int)):
-            return
+        if not _valid_id(request_id):
+            return  # e.g. requestId=true must not cancel request 1
+        assert isinstance(request_id, (str, int))
         task = self._inflight.get(request_id)
         if task is not None and not task.done():
             logger.info("Request %r cancelled by client", request_id)
@@ -385,13 +393,11 @@ class Server:
         loop = asyncio.get_running_loop()
         self._loop = loop
 
-        # Read bytes so redirected stdin uses UTF-8 on Windows too. A text
-        # stream may be substituted for stdin by callers embedding the server.
-        stdin = getattr(sys.stdin, "buffer", sys.stdin)
+        readline = _utf8_readline(sys.stdin)
         # Keep reading even when long-running tools fill asyncio's default pool.
         reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcp-stdin")
         try:
-            await self._read_messages(loop, reader, stdin.readline)
+            await self._read_messages(loop, reader, readline)
         finally:
             reader.shutdown(wait=False, cancel_futures=True)
 
@@ -402,9 +408,22 @@ class Server:
         readline: Callable[[], str | bytes],
     ) -> None:
         pending: set[asyncio.Task] = set()
+        decode_failures = 0
 
         while True:
-            line = await loop.run_in_executor(reader, readline)
+            try:
+                line = await loop.run_in_executor(reader, readline)
+            except UnicodeDecodeError as exc:
+                # A strict text stream (one already read before run()). Its
+                # decoder may not advance past the bad bytes, so stop after
+                # a few consecutive failures rather than spin.
+                self._send(self._make_error(None, -32700, f"Parse error: {exc}"))
+                decode_failures += 1
+                if decode_failures >= 3:
+                    logger.error("stdin cannot be decoded; stopping")
+                    break
+                continue
+            decode_failures = 0
             if not line:
                 # EOF — client disconnected
                 break
@@ -412,10 +431,17 @@ class Server:
             if not line:
                 continue
             try:
-                message = json.loads(
-                    line.decode("utf-8") if isinstance(line, bytes) else line
-                )
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if isinstance(line, bytes):
+                    text = line.decode("utf-8")
+                else:
+                    text = line
+                    text.encode("utf-8")  # rejects surrogate-escaped bytes
+                message = json.loads(text)
+            except (
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+                UnicodeEncodeError,
+            ) as exc:
                 logger.warning("Malformed JSON from client: %s", exc)
                 self._send(self._make_error(None, -32700, f"Parse error: {exc}"))
                 continue
@@ -444,6 +470,39 @@ class Server:
         # Let in-flight requests finish before shutting down.
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _valid_id(value: object) -> bool:
+    """A JSON-RPC id this server accepts: a string or a (non-boolean) integer."""
+    return isinstance(value, str) or (
+        isinstance(value, int) and not isinstance(value, bool)
+    )
+
+
+def _utf8_readline(stream: Any) -> Callable[[], str | bytes]:
+    """Return a readline for `stream` that decodes UTF-8 without losing input.
+
+    Windows decodes redirected stdin with the ANSI code page, so the stream
+    is switched to UTF-8 when possible. reconfigure() is refused once data
+    has been read; reading from the stream's .buffer instead would then skip
+    whatever the text layer already buffered (an embedding caller may have
+    read a preamble line), so the stream is used as it is.
+    """
+    encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+    errors = getattr(stream, "errors", None)
+    if encoding not in ("utf8", "utf8sig") or errors not in (None, "surrogateescape"):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                # surrogateescape: an invalid byte reaches _read_messages,
+                # which answers it with a parse error, instead of raising
+                # out of readline and ending the read loop.
+                reconfigure(encoding="utf-8", errors="surrogateescape")
+            except (OSError, ValueError, AttributeError):
+                logger.warning(
+                    "stdin already read with %s; leaving its encoding", encoding
+                )
+    return stream.readline
 
 
 # Tool, TextContent, CallToolResult are the only types server.py uses.

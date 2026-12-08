@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 
 from fpgazero_mcp.paths import user_cores_dir
 from fpgazero_mcp.registry.manifest import CoreManifest
+
+_VERILOG_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 #: Read-only cores shipped inside the package.
 BUILTIN_CORES_DIR = Path(__file__).parent.parent / "cores"
@@ -315,7 +318,21 @@ class CoreRegistry:
 
             params[k] = val
 
-        inst = instance_name or f"{name}_inst"
+        if instance_name:
+            if not _VERILOG_IDENT.fullmatch(instance_name):
+                return {
+                    "error": f"instance_name '{instance_name}' is not a Verilog "
+                    "identifier (letters, digits, _ and $, not starting with "
+                    "a digit or $)",
+                    "error_code": "invalid_input",
+                }
+            inst = instance_name
+        else:
+            # Registry names may hold characters an identifier cannot
+            # (e.g. "uart-lite"), so derive a legal default.
+            inst = re.sub(r"[^A-Za-z0-9_$]", "_", name) + "_inst"
+            if not re.match(r"[A-Za-z_]", inst):
+                inst = "u_" + inst
 
         # Format values for Verilog
         def _verilog_val(v: int | str | bool) -> str:
@@ -323,7 +340,8 @@ class CoreRegistry:
                 return "1" if v else "0"
             if isinstance(v, int):
                 return str(v)
-            return f'"{v}"'
+            escaped = v.replace("\\", "\\\\").replace('"', '\\"')
+            return f'"{escaped}"'
 
         param_lines = [f"        .{k}({_verilog_val(v)})" for k, v in params.items()]
         param_block = ""

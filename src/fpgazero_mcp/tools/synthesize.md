@@ -87,7 +87,17 @@ rtl/sub.v
 -f nested_filelist.f
 ```
 
-This preserves compile order and supports include paths and defines.
+This preserves compile order and supports include paths and defines. As in
+Icarus and Verilator, one directive can carry several values:
+`+incdir+rtl+common` adds two directories (each relative to the filelist) and
+`+define+A+B=1` two macros.
+
+Without a filelist, the project is searched recursively for HDL files; the
+`project_dir` path is taken literally, so a folder named `board[1]` does not
+match `board1`. Yosys expands source file names as glob patterns, so a path
+with `*`, `?` or `[` that would also match another file (`core[0].v` next to
+`core0.v`) is rejected with `invalid_input` rather than letting Yosys read the
+wrong file. Source paths containing spaces are double-quoted in the script.
 
 ## Include Path Resolution
 

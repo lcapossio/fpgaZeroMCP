@@ -83,11 +83,14 @@ def validate_project_dir(project_dir: str) -> str | None:
     return validate_path_in_roots(project_dir, "project_dir")
 
 
-# Characters that separate commands or trigger substitution in the scripts
-# these names are written into: Yosys splits commands on ';' and newlines
-# (and runs '!cmd' as a shell command), Tcl substitutes $ and [ ] and quotes
-# with { } and ". No HDL source needs them in its file name.
-_FILENAME_SCRIPT_CHARS = frozenset(';{}[]$"`')
+# Characters that separate commands or quote words in the scripts these names
+# are written into: Yosys splits commands on ';' and newlines and quotes with
+# ", and Tcl quotes with { } and " and substitutes $. No HDL source needs them
+# in its file name. Square brackets are allowed (core[0].sv): Vivado's Tcl
+# paths are brace-quoted by vivado._tcl_path, and Yosys's glob expansion of
+# file names is checked separately by yosys_glob_conflict.
+_FILENAME_SCRIPT_CHARS = frozenset(';{}$"`')
+_GLOB_CHARS = re.compile(r"[*?[]")
 
 
 def validate_filename(fname: str) -> str | None:
@@ -106,6 +109,37 @@ def validate_filename(fname: str) -> str | None:
     if ".." in p.parts:
         return f"Unsafe filename (path traversal): {fname}"
     return None
+
+
+def yosys_glob_conflict(paths: list[str]) -> str | None:
+    """Return an error if Yosys would read a different file than one listed.
+
+    Yosys expands every frontend file name as a glob pattern on POSIX hosts,
+    keeping the literal name only when the pattern matches nothing. A path
+    with wildcard characters ('core[0].v', '/work/board[1]/top.v') is
+    therefore read correctly unless the pattern also matches other files
+    ('core0.v', '/work/board1/top.v'), in which case Yosys silently reads
+    those instead.
+    """
+    for path in paths:
+        if not _GLOB_CHARS.search(path):
+            continue
+        own = os.path.normcase(os.path.abspath(path))
+        others = sorted(
+            m for m in glob.glob(path) if os.path.normcase(os.path.abspath(m)) != own
+        )
+        if others:
+            return (
+                f"Source path '{path}' contains wildcard characters, and Yosys "
+                f"treats file names as glob patterns: it would read "
+                f"'{others[0]}' instead. Rename the file or directory."
+            )
+    return None
+
+
+def _split_plusargs(value: str) -> list[str]:
+    """Split the '+'-separated values of a +incdir+/+define+ directive."""
+    return [part for part in value.split("+") if part]
 
 
 def parse_filelist(
@@ -133,10 +167,15 @@ def parse_filelist(
                     if not line or line.startswith(("#", "//")):
                         continue
                     option = line.split(maxsplit=1)
+                    # Both directives take several '+'-separated values, as in
+                    # Icarus and Verilator: +incdir+rtl+common, +define+A+B=1.
                     if line.startswith("+incdir+"):
-                        incdirs.append(str((base / line[len("+incdir+") :]).resolve()))
+                        incdirs.extend(
+                            str((base / d).resolve())
+                            for d in _split_plusargs(line[len("+incdir+") :])
+                        )
                     elif line.startswith("+define+"):
-                        defines.append(line[len("+define+") :])
+                        defines.extend(_split_plusargs(line[len("+define+") :]))
                     elif option[0] == "-f":
                         if len(option) != 2:
                             raise ValueError(f"Missing path after -f in '{path}'")
@@ -208,19 +247,25 @@ def resolve_source_inputs(
                         f"Could not read filelist '{filelist_path}': {exc}",
                     )
                 if selected.paths:
+                    conflict = yosys_glob_conflict(selected.paths)
+                    if conflict:
+                        return ResolvedSources(), conflict
                     return selected, None
                 if fallback is None:
                     fallback = selected
-        # Fallback: glob for HDL files
+        # Fallback: glob for HDL files. The root is escaped: a directory named
+        # 'board[1]' is a literal name, not a pattern matching 'board1'.
         found: list[str] = []
+        root = glob.escape(project_dir)
         for ext in exts:
-            found.extend(
-                glob.glob(os.path.join(project_dir, "**", f"*{ext}"), recursive=True)
-            )
+            found.extend(glob.glob(os.path.join(root, "**", f"*{ext}"), recursive=True))
         if not found:
             return ResolvedSources(), f"No {language} files found in '{project_dir}'"
         selected = fallback or ResolvedSources()
         selected.paths = sorted(set(found))
+        conflict = yosys_glob_conflict(selected.paths)
+        if conflict:
+            return ResolvedSources(), conflict
         return selected, None
 
     if files:
@@ -242,6 +287,9 @@ def resolve_source_inputs(
             with open(fpath, "w", encoding="utf-8") as f:
                 f.write(src)
             written.append(fpath)
+        conflict = yosys_glob_conflict(written)
+        if conflict:
+            return ResolvedSources(), conflict
         return ResolvedSources(written), None
 
     # Single code string
@@ -284,6 +332,9 @@ def yosys_read_cmds(
             return f"ghdl --std=08 {all_files} -e {top_module}\n"
         return f"ghdl --std=08 {all_files}\n"
 
+    # Yosys splits script words on whitespace; a double-quoted file name is
+    # one word, and the frontend strips the quotes before opening it.
+    paths = [f'"{p}"' if any(c.isspace() for c in p) else p for p in paths]
     lines: list[str] = []
     if language == "systemverilog":
         for p in paths:

@@ -26,7 +26,8 @@ def bit_path():
     """tmp_path-style fixture using stdlib tempfile (avoids pytest-qt plugin conflict)."""
     fd, path = tempfile.mkstemp(suffix=".bin")
     os.close(fd)
-    Path(path).write_bytes(b"FPGA")
+    # Binary like a packed bitstream: text is refused as unpacked output.
+    Path(path).write_bytes(b"\xff\x00\x00\xffFPGA")
     yield path
     if os.path.exists(path):
         os.unlink(path)

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import glob as _glob
 import hashlib
 import os
 import re
 import shutil
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 from uuid import uuid4
 
 from fpgazero_mcp.tools.boards import get_board_preset
@@ -51,9 +55,101 @@ OUTPUT_EXT = {
 }
 
 
+_RANDOM_SEED_ARGS = ("-r", "--randomize-seed")
+
+
 def has_nextpnr_seed_arg(args: list[str] | None) -> bool:
-    """Whether the extra arguments already specify a nextpnr seed."""
-    return any(arg == "--seed" or arg.startswith("--seed=") for arg in args or ())
+    """Whether the extra arguments already choose nextpnr's seed.
+
+    That includes -r/--randomize-seed: nextpnr then draws its own seed, so a
+    seed supplied by the wrapper would be reported but never used.
+    """
+    return any(
+        arg == "--seed" or arg.startswith("--seed=") or arg in _RANDOM_SEED_ARGS
+        for arg in args or ()
+    )
+
+
+# Builds that share a persistent work_dir overwrite the same netlist.json,
+# fingerprint stamp and routed output. Without serializing them, one build
+# can record its fingerprint next to another design's netlist, or collect
+# another build's routed output. The thread lock covers this process; the
+# OS file lock covers other server processes and is released by the OS if
+# a process dies, so it cannot go stale the way an O_EXCL marker can.
+_WORK_DIR_LOCK_NAME = ".fpgazero-pnr.lock"
+_work_dir_locks: dict[str, threading.Lock] = {}
+_work_dir_locks_guard = threading.Lock()
+
+
+def _try_lock_file(fd: int) -> bool:
+    os.lseek(fd, 0, os.SEEK_SET)
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock_file(fd: int) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _work_dir_lock(work_dir: str, wait_s: float) -> Iterator[bool]:
+    """Hold exclusive use of work_dir; yields False if it stayed busy."""
+    real = os.path.realpath(work_dir)
+    key = os.path.normcase(real)
+    with _work_dir_locks_guard:
+        thread_lock = _work_dir_locks.setdefault(key, threading.Lock())
+    deadline = time.monotonic() + max(wait_s, 0.0)
+    if not thread_lock.acquire(timeout=max(wait_s, 0.0)):
+        yield False
+        return
+    try:
+        try:
+            fd = os.open(
+                os.path.join(real, _WORK_DIR_LOCK_NAME), os.O_RDWR | os.O_CREAT
+            )
+        except OSError:
+            # An unwritable work_dir fails the build at its first write with
+            # a clearer error; the thread lock still serializes this process.
+            yield True
+            return
+        try:
+            while not _try_lock_file(fd):
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+            try:
+                yield True
+            finally:
+                _unlock_file(fd)
+        finally:
+            os.close(fd)
+    finally:
+        thread_lock.release()
 
 
 def _find_constraints(project_dir: str, target: str) -> str | None:
@@ -64,7 +160,9 @@ def _find_constraints(project_dir: str, target: str) -> str | None:
     ext = CONSTRAINTS_EXT.get(target)
     if not ext:
         return None
-    matches = _glob.glob(os.path.join(project_dir, f"**/*{ext}"), recursive=True)
+    matches = _glob.glob(
+        os.path.join(_glob.escape(project_dir), f"**/*{ext}"), recursive=True
+    )
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
@@ -76,6 +174,7 @@ def _find_constraints(project_dir: str, target: str) -> str | None:
 
 _HEADER_EXTS = (".vh", ".svh", ".h", ".inc")
 _INCLUDE_RE = re.compile(rb'`include\b(?:[ \t]+"([^"\r\n]+)")?')
+_TEXTIO_RE = re.compile(rb"(?i)\btextio\b")
 
 
 def _header_files(include_dirs: list[str], src_paths: list[str]) -> list[str]:
@@ -114,21 +213,34 @@ def _inputs_digest(
     """
     h = hashlib.sha256()
     h.update(script.encode("utf-8"))
+    # Which same-named header wins depends on the search order and on the
+    # directory each header sits in, so both go into the digest: moving a
+    # header to a directory searched earlier must change the fingerprint.
+    for directory in include_dirs:
+        h.update(b"\0I" + os.path.normcase(os.path.abspath(directory)).encode())
     fingerprinted = {os.path.abspath(path) for path in src_paths}
     issue = ""
-    for path in sorted(src_paths):
-        h.update(os.path.basename(path).encode("utf-8"))
+    # Yosys embeds initialized memory during synthesis, and the filename can
+    # be computed or come from a +define+ (which lands in the script), so any
+    # mention of a memory load anywhere in the inputs disables reuse.
+    if "readmem" in script:
+        issue = "HDL uses $readmemh or $readmemb; memory data can change"
+    for path in sorted(src_paths, key=lambda p: os.path.normcase(os.path.abspath(p))):
+        h.update(b"\0F" + os.path.normcase(os.path.abspath(path)).encode())
         try:
             with open(path, "rb") as f:
                 data = f.read()
         except OSError:
             issue = "could not fingerprint all synthesis inputs"
             continue
+        h.update(b"\0D%d\0" % len(data))
         h.update(data)
-        if b"$readmemh" in data or b"$readmemb" in data:
-            # Yosys embeds initialized memory during synthesis. General HDL
-            # can compute the filename, so the source digest is insufficient.
+        if b"readmem" in data:
             issue = "HDL uses $readmemh or $readmemb; memory data can change"
+        elif _TEXTIO_RE.search(data):
+            # VHDL can initialize a ROM from a file through textio at
+            # elaboration; that file is not among the hashed inputs either.
+            issue = "VHDL reads files through textio; their data can change"
         for include in _INCLUDE_RE.finditer(data):
             if include[1]:
                 name = os.fsdecode(include[1])
@@ -264,12 +376,9 @@ def place_and_route(
         effective_target = target_mhz or (preset or {}).get("clock_mhz")
         timing = result.get("timing")
         if effective_target and timing is not None:
-            timing["target_mhz"] = effective_target
-            fmax = timing.get("max_freq_mhz")
-            if timing.get("whs_ns", 0) < 0:
-                timing["meets_target"] = False
-            elif fmax is not None:
-                timing["meets_target"] = fmax >= effective_target
+            from fpgazero_mcp.tools.vivado import evaluate_target
+
+            evaluate_target(timing, effective_target)
         return result
 
     if not target or target not in NEXTPNR_BIN:
@@ -323,7 +432,11 @@ def place_and_route(
     if seed is not None and has_nextpnr_seed_arg(nextpnr_args):
         return {
             "success": False,
-            "error": "Specify the seed using either seed or nextpnr_args, not both.",
+            "error": (
+                "Specify the seed using either seed or nextpnr_args, not both. "
+                "-r/--randomize-seed also chooses the seed, so the reported "
+                "seed would not be the one nextpnr used."
+            ),
             "error_code": "invalid_input",
         }
 
@@ -515,6 +628,19 @@ def place_and_route(
         if extra_args:
             cmd.extend(extra_args)
 
+        # A routed file left by an earlier run in a reused work_dir must not
+        # pass for this run's output: nextpnr can exit 0 without writing one
+        # (e.g. --version or --help in nextpnr_args).
+        try:
+            Path(out_file).unlink(missing_ok=True)
+        except OSError as exc:
+            return {
+                "success": False,
+                "stage": "place_and_route",
+                "error": f"Could not remove the previous routed output: {exc}",
+                "error_code": "pnr_failed",
+            }
+
         pnr_timeout = deadline - _time.monotonic()
         if pnr_timeout <= 0:
             return {
@@ -550,6 +676,9 @@ def place_and_route(
         report(0.9, "place and route finished, collecting results")
         combined_output = pnr.stdout + "\n" + pnr.stderr
         pnr_ok = pnr.returncode == 0
+        missing_output = pnr_ok and not os.path.isfile(out_file)
+        if missing_output:
+            pnr_ok = False
 
         # Keep full logs on failure; truncate on success so routine runs
         # don't flood the AI client's context (timing/utilization are
@@ -589,7 +718,13 @@ def place_and_route(
             result["seed"] = seed
         if synth_trunc or pnr_trunc:
             result["logs_truncated"] = True
-        if not pnr_ok:
+        if missing_output:
+            result["error"] = (
+                "nextpnr exited successfully but wrote no routed output — see "
+                "pnr_stdout/pnr_stderr."
+            )
+            result["error_code"] = "pnr_failed"
+        elif not pnr_ok:
             result["error"] = "Place and route failed — see pnr_stdout/pnr_stderr."
             result["error_code"] = "pnr_failed"
 
@@ -639,7 +774,19 @@ def place_and_route(
         return result
 
     if use_persistent:
-        return _run_in(persistent_dir)
+        # Hold the work_dir from synthesis through artifact collection, so
+        # the netlist, its fingerprint and the routed output stay one set.
+        with _work_dir_lock(persistent_dir, timeout) as acquired:
+            if not acquired:
+                return {
+                    "success": False,
+                    "error": (
+                        f"work_dir is in use by another build; still busy after "
+                        f"{timeout} s. Use a separate work_dir per concurrent build."
+                    ),
+                    "error_code": "timeout",
+                }
+            return _run_in(persistent_dir)
     else:
         with temporary_workspace("pnr_") as tmpdir:
             return _run_in(tmpdir)

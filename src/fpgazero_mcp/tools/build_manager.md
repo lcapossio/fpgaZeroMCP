@@ -110,9 +110,24 @@ No parameters. Returns a list of all tracked builds (no full log parsing for spe
 |---|---|---|---|
 | `build_id` | string | *(required)* | Build ID to cancel |
 
-Terminates the build's whole process tree. On POSIX the build runs in its own
-session: the group gets SIGTERM, and any member still alive after 5 s gets
-SIGKILL, even if the top process already exited. On Windows, `taskkill /T /F`.
+Terminates the build's whole process tree. `start_build`, `build_status`,
+`list_builds` and `cancel_build` run on their own small thread pool, so a
+cancel is not queued behind long synthesis or place-and-route calls.
+
+- **POSIX:** the build runs in its own session. Before signalling, the process
+  table (`ps`) is snapshotted. The build's group gets SIGTERM, and so does
+  every descendant, including one that moved to a group or session of its own.
+  Anything still alive after 5 s gets SIGKILL, even if the top process already
+  exited. If `ps` is unavailable, only the build's group is signalled. A
+  descendant that left the group *and* whose launcher already exited cannot be
+  found.
+- **Windows:** the build is put in a Job Object as it starts, so every process
+  it launches belongs to the job. Cancel terminates the job, which works even
+  after the launcher (for example `cmd.exe` running a `.bat`) has exited. If the
+  job cannot be set up, `taskkill /T /F` is used instead. While a build runs,
+  the job also kills its tree if the server itself dies. Once the build has
+  exited normally the job is released without killing anything, so a process
+  the build deliberately left running survives.
 
 ## cleanup_build_logs
 
@@ -121,7 +136,11 @@ SIGKILL, even if the top process already exited. On Windows, `taskkill /T /F`.
 | `max_age_days` | integer | `7` | Delete logs older than this many days |
 | `max_total_mb` | integer | `500` | Target max total log size in MB |
 
-Deletes old logs first, then trims by size (oldest first).
+Deletes old logs first, then trims by size (oldest first). Logs of running
+builds are kept, including builds started by another fpgaZeroMCP server that
+shares the data dir (one server runs per MCP client). On POSIX a build holds an
+exclusive `flock` on its log for as long as it runs, and cleanup skips any log
+it cannot lock; on Windows an open log cannot be deleted in the first place.
 
 ## File Locations
 
