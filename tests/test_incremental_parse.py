@@ -115,9 +115,13 @@ class TestBuildLogParser:
         assert r["errors"] == 2  # ERROR + CRITICAL WARNING
         assert r["slack"]["wns_ns"] == -0.123
 
+        # A flow log follows the step that runs: nextpnr after Yosys.
         r = parse_build_log(YOSYS_NEXTPNR_LOG)
-        assert r["tool"] == "yosys"
+        assert r["tool"] == "nextpnr"
         assert r["tools_detected"] == ["nextpnr", "yosys"]
+        assert r["phase_history"][0] == "yosys_elaboration"
+        assert r["phase"] == "nextpnr_timing"
+        assert r["utilization"]["luts"]["used"] == 500
 
 
 # ---------------------------------------------------------------------------

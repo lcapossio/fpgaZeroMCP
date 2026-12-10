@@ -11,10 +11,12 @@ Supported tools (auto-detected):
   - GHDL (VHDL analysis, elaboration, simulation)
 
 Scans build logs in a single pass to extract:
-  - Detected tool
+  - Detected tool (the running step of a ghdl -> yosys -> nextpnr flow log)
   - Current build phase with per-phase elapsed line counts
   - Resource utilization (LUTs, FFs, BRAMs, IOs, DSPs, ALMs, ALUTs, MLABs)
-  - Timing metrics (Fmax, WNS, TNS, WHS, THS, critical path, restricted Fmax)
+  - Yosys cell counts from the final ``stat`` output
+  - Timing metrics (Fmax, WNS, TNS, WHS, THS, pulse width, critical path,
+    restricted Fmax)
   - Placer/router progress estimation
   - Congestion indicators
   - Accurate warning/error counts (tool-specific patterns)
@@ -33,7 +35,10 @@ from dataclasses import dataclass, field
 
 _TOOL_SIGNATURES: list[tuple[str, re.Pattern]] = [
     ("yosys", re.compile(r"Yosys \d|yosys>|Executing \w+ pass", re.I)),
-    ("nextpnr", re.compile(r"nextpnr|Info: (?:Pack|Plac|Rout|Device)", re.I)),
+    (
+        "nextpnr",
+        re.compile(r"nextpnr|Info: (?:Pack|Plac|Rout|Device|Using uarch)", re.I),
+    ),
     (
         "vivado",
         re.compile(
@@ -41,8 +46,25 @@ _TOOL_SIGNATURES: list[tuple[str, re.Pattern]] = [
         ),
     ),
     ("quartus", re.compile(r"quartus_|Quartus |Analysis & Synthesis|Fitter \(", re.I)),
-    ("ghdl", re.compile(r"ghdl|GHDL \d", re.I)),
+    # GHDL diagnostics name the source file: "tb.vhd:15:5:@100ns:(report note)"
+    # from a simulation, "broken.vhd:10:14:error: ..." from analysis.
+    ("ghdl", re.compile(r"ghdl|GHDL \d|\.vhdl?:\d+:\d+:", re.I)),
 ]
+
+# A script that runs one tool after another (ghdl -> yosys -> nextpnr) writes
+# one log. The tool that runs later takes over, so phases, utilization and
+# timing follow the step that is running rather than staying on the first
+# tool's patterns. Only these forward steps switch: a Yosys log can name
+# GHDL (the ghdl plugin), and Vivado/Quartus run their whole flow in one tool.
+# The switch needs a line the later tool prints itself, not just its name (a
+# Yosys log can echo "-o build/nextpnr.json").
+_FLOW_ORDER = {"ghdl": 0, "yosys": 1, "nextpnr": 2}
+_FLOW_SWITCH: dict[str, re.Pattern] = {
+    # The banner line is indented: " Yosys 0.66+94 (git sha1 ...)".
+    "yosys": re.compile(r"^(?:\s*Yosys \d+\.\d+\S* \(|(?:\d+\.)+ Executing )"),
+    "nextpnr": re.compile(r"^Info: (?:Pack|Plac|Rout|Device|Using uarch)"),
+}
+_FLOW_SWITCH_FIRST = frozenset(" \tIY0123456789")  # first characters they can match
 
 
 # ---------------------------------------------------------------------------
@@ -50,26 +72,38 @@ _TOOL_SIGNATURES: list[tuple[str, re.Pattern]] = [
 # ---------------------------------------------------------------------------
 
 _PHASES: dict[str, list[tuple[str, re.Pattern]]] = {
+    # Yosys phases never move backwards (see _YOSYS_RANK): synth_* reads
+    # its cell library mid-run, re-runs HIERARCHY at the end, and alternates
+    # OPT with TECHMAP dozens of times, which made one run bounce through
+    # ~50 phase changes and finish on "elaboration".
     "yosys": [
         (
             "read_design",
-            re.compile(r"(?:Parsing|Reading) (?:Verilog|SystemVerilog|VHDL)", re.I),
+            re.compile(
+                r"Executing \S+ frontend|(?:Parsing|Reading) (?:Verilog|SystemVerilog|VHDL)",
+                re.I,
+            ),
         ),
+        ("elaboration", re.compile(r"Executing (?:HIERARCHY|PROC)\b", re.I)),
+        ("synthesis", re.compile(r"Executing SYNTH\w*", re.I)),
+        ("optimization", re.compile(r"Executing (?:OPT|FLATTEN|MEMORY)\b", re.I)),
         (
-            "elaboration",
-            re.compile(r"Executing (?:HIERARCHY|PROC)|Generating RTLIL", re.I),
+            "mapping",
+            re.compile(r"Executing (?:TECHMAP|ABC9?|MAP_\w+|DFFLEGALIZE)", re.I),
         ),
-        (
-            "optimization",
-            re.compile(r"Executing (?:OPT|TECHMAP|ABC|FLATTEN|MEMORY)", re.I),
-        ),
-        ("synthesis", re.compile(r"Executing (?:SYNTH_\w+)", re.I)),
-        ("mapping", re.compile(r"Executing (?:ABC9?|MAP_\w+|DFFLEGALIZE)", re.I)),
-        ("write_output", re.compile(r"Executing (?:WRITE_|write_)", re.I)),
+        ("write_output", re.compile(r"Executing (?:WRITE_\w+|\w+ backend)", re.I)),
     ],
     "nextpnr": [
-        ("packing", re.compile(r"Packing\.\.\.|Info: Packing")),
-        ("placing", re.compile(r"Placer|SA placement|HeAP Placer|Info: Plac")),
+        # "Info: Placing PLLs.." is printed by the ice40 packer, so placement
+        # starts at the placer's own messages, not at any "Info: Plac".
+        ("packing", re.compile(r"Packing\.\.\.|Info: Pack(?:ing)?\b")),
+        (
+            "placing",
+            re.compile(
+                r"Placer|SA placement|Info: Placed \d+ cells"
+                r"|Info: Creating initial (?:analytic )?placement"
+            ),
+        ),
         ("routing", re.compile(r"Router|Routing\.\.\.|Info: Rout")),
         ("timing", re.compile(r"Max frequency|Info: Max frequency")),
         ("bitstream", re.compile(r"Writing bitstream|icepack|ecppack")),
@@ -137,7 +171,14 @@ _PHASES: dict[str, list[tuple[str, re.Pattern]]] = {
         ("fit", re.compile(r"quartus_fit|Fitter \(|Starting Fitter", re.I)),
         ("place", re.compile(r"Fitter.*Placement|quartus_fit.*placement", re.I)),
         ("route", re.compile(r"Fitter.*Routing|quartus_fit.*routing", re.I)),
-        ("sta", re.compile(r"quartus_sta|TimeQuest|Timing Analyzer|Slow.*Model", re.I)),
+        # Not a bare "Timing Analyzer": the Fitter prints "Please refer to
+        # report_sdc in the Timing Analyzer" while it runs.
+        (
+            "sta",
+            re.compile(
+                r"quartus_sta|Running .*Timing Analyzer|TimeQuest|Slow.*Model", re.I
+            ),
+        ),
         (
             "asm",
             re.compile(
@@ -205,19 +246,30 @@ _PHASE_LABELS: dict[str, dict[str, str]] = {
 # ---------------------------------------------------------------------------
 
 _ERROR_PATTERNS: dict[str, re.Pattern] = {
-    "yosys": re.compile(r"^ERROR:", re.M),
+    # Frontend errors carry the source position: "top.v:4: ERROR: syntax error".
+    # "-- Running command `...`" echoes a script line, not a diagnostic.
+    "yosys": re.compile(r"^(?!-- )(?:.+?:\d+: )?ERROR:", re.M),
     "nextpnr": re.compile(r"^ERROR:|Error:", re.M),
     "vivado": re.compile(r"^ERROR:\s|CRITICAL WARNING:", re.M),
     "quartus": re.compile(r"^Error \(\d+\):", re.M),
-    "ghdl": re.compile(r":\d+:\d+:\s*error:", re.I),
+    # Analysis errors, plus failed assertions/reports from a simulation run:
+    # "tb.vhd:16:5:@100ns:(assertion error): unexpected count".
+    "ghdl": re.compile(
+        r":\d+:\d+:\s*error:|:\d+:\d+:@[^:]*:\((?:assertion|report) (?:error|failure)\)",
+        re.I,
+    ),
 }
 
 _WARNING_PATTERNS: dict[str, re.Pattern] = {
     "yosys": re.compile(r"^Warning:", re.M),
     "nextpnr": re.compile(r"^Warning:|Warning:", re.M),
     "vivado": re.compile(r"^WARNING:\s", re.M),
-    "quartus": re.compile(r"^Warning \(\d+\):", re.M),
-    "ghdl": re.compile(r":\d+:\d+:\s*warning:", re.I),
+    # Quartus's own "0 errors, 8 warnings" summary counts critical warnings.
+    "quartus": re.compile(r"^(?:Critical )?Warning \(\d+\):", re.M),
+    "ghdl": re.compile(
+        r":\d+:\d+:\s*warning:|:\d+:\d+:@[^:]*:\((?:assertion|report) warning\)",
+        re.I,
+    ),
 }
 
 # Fallback for unknown tools
@@ -229,28 +281,28 @@ _WARNING_FALLBACK = re.compile(r"^(?:WARNING|Warning)[:\s]", re.M)
 # Utilization patterns per tool
 # ---------------------------------------------------------------------------
 
+
+def _nextpnr_util_row(labels: str) -> re.Pattern:
+    """A "Device utilisation" row, "Info: <tab> TRELLIS_COMB:  56/ 24288  0%".
+    The label must be a whole cell type: "LUT4" must not match "SB_LUT4", nor
+    "DFF" match "SB_DFFER"."""
+    return re.compile(rf"(?<![\w$])({labels}):\s*([\d,]+)\s*/\s*([\d,]+)")
+
+
+# Cell types per family (iCE40 / ECP5 / Nexus / Gowin). ECP5's TRELLIS_RAMW
+# is distributed RAM, not block RAM; ECP5 block RAM is DP16KD.
 _UTIL_NEXTPNR = [
+    (_nextpnr_util_row(r"ICESTORM_LC|TRELLIS_COMB|OXIDE_COMB|LUT4"), "luts", 3),
+    (_nextpnr_util_row(r"SB_DFF\w*|TRELLIS_FF|OXIDE_FF|DFF"), "ffs", 3),
     (
-        re.compile(r"(ICESTORM_LC|LUT4|OXIDE_COMB)[:\s]+([\d,]+)\s*/\s*([\d,]+)"),
-        "luts",
-        3,
-    ),
-    (
-        re.compile(r"(SB_DFF\w*|TRELLIS_FF|OXIDE_FF)[:\s]+([\d,]+)\s*/\s*([\d,]+)"),
-        "ffs",
-        3,
-    ),
-    (
-        re.compile(r"(SB_RAM\w*|BRAM\w*|EBR\w*|RAMW\w*)[:\s]+([\d,]+)\s*/\s*([\d,]+)"),
+        _nextpnr_util_row(
+            r"ICESTORM_RAM|SB_RAM\w*|DP16KD|OXIDE_EBR|EBR\w*|BSRAM|BRAM\w*"
+        ),
         "brams",
         3,
     ),
-    (re.compile(r"(SB_IO|TRELLIS_IO|OXIDE_IO)[:\s]+([\d,]+)\s*/\s*([\d,]+)"), "ios", 3),
-    (
-        re.compile(r"(DSP48\w*|MULT18\w*|MUL18\w*)[:\s]+([\d,]+)\s*/\s*([\d,]+)"),
-        "dsps",
-        3,
-    ),
+    (_nextpnr_util_row(r"SB_IO|TRELLIS_IO|OXIDE_IO|IOB"), "ios", 3),
+    (_nextpnr_util_row(r"ICESTORM_DSP|DSP48\w*|MULT18\w*|MUL18\w*"), "dsps", 3),
 ]
 
 
@@ -329,8 +381,13 @@ _UTIL_QUARTUS = [
 
 # Numbers are captured as \d+(?:\.\d*)? rather than [\d.]+ so a sentence-ending
 # period isn't swallowed (Vivado: "Timing Summary WNS=6.361. For the...").
+# The clock is quoted and keeps its full net name: 'clk$SB_IO_IN_$glb_clk'
+# (iCE40), '$glbnet$clk$TRELLIS_IO_IN' (ECP5), 'u_tx.clk' (Gowin). The
+# unquoted form is possessive: backtracking it into [^:]* is quadratic on a
+# long line with no colon.
 _RE_NEXTPNR_FMAX = re.compile(
-    r"Max frequency for clock\s+'?(\w+)'?[^:]*:\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz(?:\s*\((\w+))?"
+    r"Max frequency for clock\s+(?:'(.*?)'\s*|(\w++)[^:]*):\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz"
+    r"(?:\s*\((\w+))?"
 )
 _RE_CRITICAL_PATH = re.compile(r"Critical path[^:]*:\s*(\d+(?:\.\d*)?|\.\d+)\s*ns")
 _RE_VIVADO_FMAX = re.compile(
@@ -340,12 +397,38 @@ _RE_QUARTUS_FMAX = re.compile(r"Fmax\s*[;:]\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz", re.I
 _RE_QUARTUS_RESTRICTED_FMAX = re.compile(
     r"Restricted\s+Fmax\s*[;:]\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz", re.I
 )
+# "Worst-case setup slack : -0.123" or, from Quartus Pro's quartus_sta,
+# "Info (332146): Worst-case setup slack is -0.123".
 _RE_QUARTUS_SETUP_SLACK = re.compile(
-    r"(?:Worst.case )?[Ss]etup\s+slack\s*[;:]\s*(-?(?:\d+(?:\.\d*)?|\.\d+))", re.I
+    r"(?:Worst.case )?[Ss]etup\s+slack\s*(?:[;:]|\bis\b)\s*(-?(?:\d+(?:\.\d*)?|\.\d+))",
+    re.I,
 )
 _RE_QUARTUS_HOLD_SLACK = re.compile(
-    r"(?:Worst.case )?[Hh]old\s+slack\s*[;:]\s*(-?(?:\d+(?:\.\d*)?|\.\d+))", re.I
+    r"(?:Worst.case )?[Hh]old\s+slack\s*(?:[;:]|\bis\b)\s*(-?(?:\d+(?:\.\d*)?|\.\d+))",
+    re.I,
 )
+_RE_QUARTUS_MPW_SLACK = re.compile(
+    r"Worst.case minimum pulse width slack\s*(?:[;:]|\bis\b)\s*(-?(?:\d+(?:\.\d*)?|\.\d+))",
+    re.I,
+)
+_RE_QUARTUS_NOT_MET = re.compile(
+    r"^Critical Warning \(\d+\): Timing requirements not met"
+)
+
+# report_timing_summary's "Design Timing Summary": a header row, a dashed
+# row, then the values. It is the signoff number; the "WNS=" lines before it
+# are placer/router estimates (6.667 estimated vs 6.668 reported).
+_RE_VIVADO_SUMMARY_HEADER = re.compile(r"^\s*WNS\(ns\)\s+TNS\(ns\)")
+# "NA" where a check was not analysed (no setup paths, say).
+_RE_VIVADO_SUMMARY_VALUES = re.compile(r"^\s*(?:-?\d+\.\d+|NA)\s+(?:-?\d+\.\d+|NA)\s")
+# Columns of the values row: WNS TNS (2 counts) WHS THS (2 counts) WPWS ...
+_VIVADO_SUMMARY_COLUMNS = {
+    0: "wns_ns",
+    1: "tns_ns",
+    4: "whs_ns",
+    5: "ths_ns",
+    8: "wpws_ns",  # pulse width: a clock faster than the primitive allows
+}
 
 _SLACK_PATTERNS = [
     (
@@ -391,6 +474,34 @@ _RE_NEXTPNR_ROUTE_PASS = re.compile(r"Pass\s+(\d+)", re.I)
 _RE_VIVADO_PHASE_STEP = re.compile(r"Phase\s+(\d+)\.(\d+)", re.I)
 _RE_QUARTUS_FIT_PCT = re.compile(r"(\d+)%\s+(?:complete|done)", re.I)
 
+# Yosys
+_YOSYS_RANK = {
+    "read_design": 0,
+    "elaboration": 1,
+    "synthesis": 1,  # synth_* runs before its own HIERARCHY step
+    "optimization": 2,
+    "mapping": 3,
+    "write_output": 4,
+}
+# Numbered step header, "3.1. Executing Verilog-2005 frontend: ..."
+_RE_YOSYS_STEP = re.compile(r"^(\d+(?:\.\d+)*)\. ")
+_RE_YOSYS_STAT_START = re.compile(r"^(?:\d+(?:\.\d+)*\. )?Printing statistics\.")
+_RE_YOSYS_STAT_SECTION = re.compile(r"^=== .+ ===\s*$")
+# The cell list of a stat section. Yosys >= 0.5x:
+#        72 submodules
+#        12   SB_CARRY
+# older Yosys:
+#    Number of cells:                 69
+#      SB_CARRY                       12
+# ``stat -hierarchy`` prints two counts per row (with and without
+# submodules); the first one is kept.
+_RE_YOSYS_CELLS_NEW = re.compile(r"^\s+\d+(?:\s+(?:\d+|-))? (?:cells|submodules)\s*$")
+_RE_YOSYS_CELLS_OLD = re.compile(r"^\s+Number of cells:\s+\d+\s*$")
+_RE_YOSYS_TYPE_NEW = re.compile(r"^\s+(\d+)(?:\s+(?:\d+|-))?\s{2,}(\S+)\s*$")
+_RE_YOSYS_TYPE_OLD = re.compile(r"^\s+(\S+)\s+(\d+)\s*$")
+# Bookkeeping cells that aren't hardware.
+_YOSYS_IGNORED_CELLS = frozenset({"$scopeinfo"})
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -408,11 +519,12 @@ def _pf(s: str) -> float:
 
 
 def _make_util(used: float, total: float) -> dict:
-    pct = round(used / max(total, 0.001) * 100, 1)
+    # Not capped at 100: nextpnr prints "ICESTORM_LC: 2790/ 1280 217%" for a
+    # design that doesn't fit, and that is what the user needs to see.
     return {
         "used": used,
         "total": total,
-        "pct": min(pct, 100.0) if total > 0 else 0.0,
+        "pct": round(used / total * 100, 1) if total > 0 else 0.0,
     }
 
 
@@ -435,10 +547,18 @@ class _Collector:
     warnings: int = 0
     errors: int = 0
     progress: dict = field(default_factory=dict)
+    cell_counts: dict[str, int] = field(default_factory=dict)
     _phase_start_line: int = 0
     _tools_seen: set = field(default_factory=set)
     _place_iters: int = 0
     _route_passes: int = 0
+    _yosys_depth: int = 0  # nesting of the last numbered Yosys step
+    _yosys_rank: int = -1  # furthest Yosys phase reached
+    # 0 outside a Yosys stat, 1 in one, 2/3 in its cell list (new/old layout)
+    _stat_state: int = 0
+    _vivado_summary: bool = False  # saw the Design Timing Summary header
+    # nextpnr clock -> (fmax MHz, PASS/FAIL or None), latest report per clock
+    _clocks: dict[str, tuple[float, bool | None]] = field(default_factory=dict)
 
     def _set_phase(self, name: str, line_no: int) -> None:
         prefixed = f"{self.tool}_{name}" if self.tool not in ("unknown",) else name
@@ -462,6 +582,9 @@ _UTIL_BY_TOOL: dict[str, list[tuple[re.Pattern, str, int]]] = {
     "quartus": _UTIL_QUARTUS,
     "unknown": _UTIL_NEXTPNR + _UTIL_VIVADO + _UTIL_QUARTUS,
 }
+# Every utilization row contains this character ("54/ 5280", "| 20800 |"),
+# so lines without it skip the patterns.
+_UTIL_HINT = {"nextpnr": "/", "quartus": "/", "vivado": "|"}
 
 
 def _detect_tool(line: str, seen: set) -> str | None:
@@ -476,6 +599,9 @@ def _detect_tool(line: str, seen: set) -> str | None:
 
 
 def _process_phase(c: _Collector, line: str, line_no: int) -> None:
+    if c.tool == "yosys":
+        _process_yosys_phase(c, line, line_no)
+        return
     phases = _ALL_PHASES if c.tool == "unknown" else _PHASES.get(c.tool, [])
     for phase_name, pat in phases:
         if pat.search(line):
@@ -483,7 +609,81 @@ def _process_phase(c: _Collector, line: str, line_no: int) -> None:
             return
 
 
+def _process_yosys_phase(c: _Collector, line: str, line_no: int) -> None:
+    if line[:1].isdigit():
+        m = _RE_YOSYS_STEP.match(line)
+        if m:
+            c._yosys_depth = m.group(1).count(".") + 1
+            # Step 1 again: another Yosys run starts. A new top-level command
+            # after output was written (a write_rtlil checkpoint before
+            # synth_*) starts the order over too.
+            if m.group(1) == "1" or (
+                c._yosys_depth == 1 and c._yosys_rank == _YOSYS_RANK["write_output"]
+            ):
+                c._yosys_rank = -1
+    for phase_name, pat in _PHASES["yosys"]:
+        if pat.search(line):
+            # A frontend run inside a pass (synth_ice40 reading its
+            # cells_sim.v as step 3.1) is not the design being read, and a
+            # backend deep inside one (abc9's XAIGER at 3.42.19.3) is not the
+            # output; synth_* -json writes the netlist at depth 2 (3.51).
+            if phase_name == "read_design" and c._yosys_depth > 1:
+                return
+            if phase_name == "write_output" and c._yosys_depth > 2:
+                return
+            rank = _YOSYS_RANK[phase_name]
+            if rank < c._yosys_rank:
+                return
+            c._yosys_rank = rank
+            c._set_phase(phase_name, line_no)
+            return
+
+
+def _process_yosys_stat(c: _Collector, line: str) -> None:
+    """Cell counts from the last section of the last ``stat`` output, which
+    is the whole design ("=== design hierarchy ===") when there are
+    submodules and the only module otherwise."""
+    if "Printing statistics" in line and _RE_YOSYS_STAT_START.match(line):
+        c._stat_state = 1
+        c.cell_counts = {}
+        return
+    if not c._stat_state:
+        return
+    if _RE_YOSYS_STEP.match(line):  # the next step ends the stat output
+        c._stat_state = 0
+        return
+    if _RE_YOSYS_STAT_SECTION.match(line):
+        c._stat_state = 1
+        c.cell_counts = {}
+        return
+    if _RE_YOSYS_CELLS_NEW.match(line):
+        c._stat_state = 2
+        return
+    if _RE_YOSYS_CELLS_OLD.match(line):
+        c._stat_state = 3
+        return
+    if c._stat_state == 2:
+        m = _RE_YOSYS_TYPE_NEW.match(line)
+        if not m:
+            c._stat_state = 1
+            return
+        count, cell = int(m.group(1)), m.group(2)
+    elif c._stat_state == 3:
+        m = _RE_YOSYS_TYPE_OLD.match(line)
+        if not m:
+            c._stat_state = 1
+            return
+        cell, count = m.group(1), int(m.group(2))
+    else:
+        return
+    if cell not in _YOSYS_IGNORED_CELLS:
+        c.cell_counts[cell] = count
+
+
 def _process_util(c: _Collector, line: str) -> None:
+    hint = _UTIL_HINT.get(c.tool)
+    if hint is not None and hint not in line:
+        return
     for pat, label, ngroups in _UTIL_BY_TOOL.get(c.tool, ()):
         m = pat.search(line)
         if m:
@@ -495,14 +695,41 @@ def _process_util(c: _Collector, line: str) -> None:
                 c.utilization[label] = _make_util(_pi(m.group(1)), _pi(m.group(2)))
 
 
+def _record_nextpnr_clock(
+    c: _Collector, clock: str, fmax: float, passed: bool | None
+) -> None:
+    """nextpnr reports each clock on its own line, once after placement and
+    again after routing. Timing is met only if every clock passes, and a
+    failing clock is the one reported."""
+    c._clocks[clock] = (fmax, passed)
+    failing = next(((n, f) for n, (f, p) in c._clocks.items() if p is False), None)
+    c.timing["clock"], c.timing["fmax_mhz"] = failing or (clock, fmax)
+    verdicts = [p for _, p in c._clocks.values() if p is not None]
+    if verdicts:
+        c.timing["met"] = all(verdicts)
+    else:
+        c.timing.pop("met", None)
+    if len(c._clocks) > 1:
+        c.timing["clocks"] = {
+            n: {"fmax_mhz": f, **({"met": p} if p is not None else {})}
+            for n, (f, p) in c._clocks.items()
+        }
+
+
 def _process_timing(c: _Collector, line: str) -> None:
     # nextpnr Fmax
     m = _RE_NEXTPNR_FMAX.search(line)
     if m:
-        c.timing["clock"] = m.group(1)
-        c.timing["fmax_mhz"] = float(m.group(2))
-        if m.group(3):
-            c.timing["met"] = m.group(3).upper() == "PASS"
+        _record_nextpnr_clock(
+            c,
+            m.group(1) if m.group(1) is not None else m.group(2),
+            float(m.group(3)),
+            m.group(4).upper() == "PASS" if m.group(4) else None,
+        )
+        return
+
+    if c.tool == "quartus" and _RE_QUARTUS_NOT_MET.search(line):
+        c.timing["met"] = False
         return
 
     # Critical path
@@ -511,25 +738,29 @@ def _process_timing(c: _Collector, line: str) -> None:
         c.timing["critical_path_ns"] = float(m.group(1))
         return
 
-    # Quartus Restricted Fmax (before regular)
-    m = _RE_QUARTUS_RESTRICTED_FMAX.search(line)
-    if m:
-        c.timing["restricted_fmax_mhz"] = float(m.group(1))
-        return
+    # Quartus Restricted Fmax, before the plain Fmax patterns (Vivado's
+    # included) that would also match it.
+    if c.tool in ("quartus", "unknown"):
+        m = _RE_QUARTUS_RESTRICTED_FMAX.search(line)
+        if m:
+            c.timing["restricted_fmax_mhz"] = float(m.group(1))
+            return
 
-    # Fmax (Vivado or Quartus regular)
     if c.tool in ("vivado", "unknown"):
         m = _RE_VIVADO_FMAX.search(line)
         if m:
             c.timing["fmax_mhz"] = float(m.group(1))
             return
-    if c.tool in ("quartus", "unknown"):
-        m = _RE_QUARTUS_FMAX.search(line)
-        if m:
-            c.timing["fmax_mhz"] = float(m.group(1))
-            return
 
-    # Quartus setup/hold slack
+    # Quartus wording; other tools' logs can quote it (a simulation report).
+    if c.tool not in ("quartus", "unknown"):
+        return
+    m = _RE_QUARTUS_FMAX.search(line)
+    if m:
+        c.timing["fmax_mhz"] = float(m.group(1))
+        return
+
+    # Setup/hold slack
     m = _RE_QUARTUS_SETUP_SLACK.search(line)
     if m:
         c.timing["setup_slack_ns"] = float(m.group(1))
@@ -537,9 +768,31 @@ def _process_timing(c: _Collector, line: str) -> None:
     m = _RE_QUARTUS_HOLD_SLACK.search(line)
     if m:
         c.timing["hold_slack_ns"] = float(m.group(1))
+        return
+    m = _RE_QUARTUS_MPW_SLACK.search(line)
+    if m:
+        c.timing["min_pulse_width_slack_ns"] = float(m.group(1))
 
 
 def _process_slack(c: _Collector, line: str) -> None:
+    if c.tool == "vivado":
+        if _RE_VIVADO_SUMMARY_HEADER.match(line):
+            c._vivado_summary = True
+            return
+        if c._vivado_summary:
+            if _RE_VIVADO_SUMMARY_VALUES.match(line):
+                c._vivado_summary = False
+                values = line.split()
+                for col, key in _VIVADO_SUMMARY_COLUMNS.items():
+                    try:
+                        c.slack[key] = float(values[col])
+                    except (IndexError, ValueError):
+                        # "NA": not analysed. The table is the signoff
+                        # result, so an earlier estimate doesn't stand.
+                        c.slack.pop(key, None)
+            elif not re.match(r"\s*(?:-{3,}|$)", line):
+                c._vivado_summary = False  # not the table after all
+            return
     for key, pat in _SLACK_PATTERNS:
         m = pat.search(line)
         if m:
@@ -629,12 +882,21 @@ class BuildLogParser:
         parsed as if it were complete — callers must split on newlines)."""
         c = self._c
         for line in text.splitlines():
-            # Tool detection (first match sticks, but keep scanning for multi-tool flows)
+            # Tool detection: the first match sets the tool; a later step of
+            # a ghdl -> yosys -> nextpnr flow takes over (see _FLOW_ORDER).
             detected = _detect_tool(line, c._tools_seen)
-            if detected and c.tool == "unknown":
-                c.tool = detected
+            if c.tool == "unknown":
+                if detected:
+                    c.tool = detected
+            elif _FLOW_ORDER.get(c.tool, 99) < 2 and line[:1] in _FLOW_SWITCH_FIRST:
+                for tool, pat in _FLOW_SWITCH.items():
+                    if _FLOW_ORDER[tool] > _FLOW_ORDER[c.tool] and pat.match(line):
+                        c.tool = tool
+                        break
 
             _process_phase(c, line, self._lines)
+            if c.tool == "yosys":
+                _process_yosys_stat(c, line)
 
             # Metrics (only relevant patterns based on detected tool)
             for process in _METRIC_PROCESSORS:
@@ -646,6 +908,14 @@ class BuildLogParser:
                     # than failing build_status for the rest of the build.
                     pass
             self._lines += 1
+
+    def skip(self) -> None:
+        """Note that part of the log was skipped and the next chunk does not
+        follow the last one: a table or list the head ended inside is not
+        continued by whatever comes after the gap."""
+        c = self._c
+        c._stat_state = 0
+        c._vivado_summary = False
 
     def result(self) -> dict:
         """Structured results for everything fed so far."""
@@ -687,12 +957,18 @@ class BuildLogParser:
         }
         if c.timing:
             result["timing"] = dict(c.timing)
+            if "clocks" in c.timing:
+                result["timing"]["clocks"] = {
+                    k: dict(v) for k, v in c.timing["clocks"].items()
+                }
         if c.slack:
             result["slack"] = dict(c.slack)
         if c.congestion:
             result["congestion"] = dict(c.congestion)
         if c.progress:
             result["progress"] = dict(c.progress)
+        if c.cell_counts:
+            result["cell_counts"] = dict(c.cell_counts)
         if len(c._tools_seen) > 1:
             result["tools_detected"] = sorted(c._tools_seen)
         result["warnings"] = c.warnings
@@ -735,7 +1011,15 @@ def _assess_health(
     # High utilization
     for res, data in utilization.items():
         pct = data.get("pct", 0)
-        if pct > 95:
+        # used > total, not pct > 100: 1/0 has no percentage and 24289/24288
+        # rounds to 100.0, yet neither fits.
+        if data.get("used", 0) > data.get("total", 0):
+            status = "critical" if status != "error" else status
+            concerns.append(
+                f"{res} utilization at {pct}% ({data['used']}/{data['total']})"
+                " — over capacity, the design does not fit this device"
+            )
+        elif pct > 95:
             status = "critical" if status != "error" else status
             concerns.append(
                 f"{res} utilization at {pct}% — nearly full, expect congestion"
@@ -748,10 +1032,13 @@ def _assess_health(
     # Timing — Fmax met flag (nextpnr)
     if timing.get("met") is False:
         status = "critical" if status != "error" else status
-        concerns.append(
-            f"Timing FAILED — Fmax {timing.get('fmax_mhz', '?')} MHz "
-            f"does not meet constraint"
-        )
+        if "fmax_mhz" in timing:
+            concerns.append(
+                f"Timing FAILED — Fmax {timing['fmax_mhz']} MHz "
+                f"does not meet constraint"
+            )
+        else:
+            concerns.append("Timing FAILED — timing requirements not met")
 
     # Timing — Quartus setup slack
     setup_slack = timing.get("setup_slack_ns")
@@ -763,11 +1050,20 @@ def _assess_health(
             status = "warning"
         concerns.append(f"Setup slack = {setup_slack} ns — very tight margin")
 
-    # Timing — Quartus hold slack
-    hold_slack = timing.get("hold_slack_ns")
-    if hold_slack is not None and hold_slack < 0:
-        status = "critical" if status != "error" else status
-        concerns.append(f"Hold slack = {hold_slack} ns — hold violation")
+    # Hold slack (Quartus worst-case hold, Vivado WHS)
+    for hold_slack in (timing.get("hold_slack_ns"), slack.get("whs_ns")):
+        if hold_slack is not None and hold_slack < 0:
+            status = "critical" if status != "error" else status
+            concerns.append(f"Hold slack = {hold_slack} ns — hold violation")
+
+    # Pulse width (Quartus minimum pulse width, Vivado WPWS)
+    for pws in (timing.get("min_pulse_width_slack_ns"), slack.get("wpws_ns")):
+        if pws is not None and pws < 0:
+            status = "critical" if status != "error" else status
+            concerns.append(
+                f"Pulse width slack = {pws} ns — the clock is faster than the "
+                "device primitives allow"
+            )
 
     # Slack — Vivado WNS
     wns = slack.get("wns_ns")

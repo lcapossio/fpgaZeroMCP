@@ -1,0 +1,274 @@
+Info: *******************************************************************
+Info: Running Quartus Prime Shell
+    Info: Version 26.1.0 Build 110 03/26/2026 SC Pro Edition
+    Info: Copyright (C) 2026  Altera Corporation. All rights reserved.
+    Info: Your use of Altera Corporation's design tools, logic functions 
+    Info: and other software and tools, and any partner logic 
+    Info: functions, and any output files from any of the foregoing 
+    Info: (including device programming or simulation files), and any 
+    Info: associated documentation or information are expressly subject 
+    Info: to the terms and conditions of the Altera Program License 
+    Info: Subscription Agreement, the Altera Quartus Prime License Agreement,
+    Info: the Altera IP License Agreement, or other applicable license
+    Info: agreement, including, without limitation, that your use is for
+    Info: the sole purpose of programming logic devices manufactured by
+    Info: Altera and sold by Altera or its authorized distributors.  Please
+    Info: refer to the Altera Software License Subscription Agreements 
+    Info: on the Quartus Prime software download page.
+    Info: Processing started: Thu Dec 10 16:21:05 2026
+    Info: System process ID: 35228
+Info: Command: quartus_sh --flow compile mul_logic
+Info: Quartus(args): compile mul_logic
+Info: Project Name = /work/mul/mul_logic
+Info: Revision Name = mul_logic
+Info: 2026-12-10 16:21:06 worker[0] started.
+Info: Run task: IP Generation
+Info: *******************************************************************
+Info: Running Quartus Prime IP Generation Tool
+    Info: Version 26.1.0 Build 110 03/26/2026 SC Pro Edition
+    Info: Processing started: Thu Dec 10 16:21:07 2026
+    Info: System process ID: 36116
+Info: Command: quartus_ipgenerate mul_logic -c mul_logic --run_default_mode_op
+Info: Quartus Prime IP Generation Tool was successful. 0 errors, 0 warnings
+    Info: Peak virtual memory: 457 megabytes
+    Info: Processing ended: Thu Dec 10 16:21:08 2026
+    Info: Elapsed time: 00:00:01
+    Info: System process ID: 36116
+Info: Run task: HSSI Support Logic Generation
+Info: *******************************************************************
+Info: Running Quartus Prime Logic Generation Tool
+    Info: Version 26.1.0 Build 110 03/26/2026 SC Pro Edition
+    Info: Processing started: Thu Dec 10 16:21:09 2026
+    Info: System process ID: 14416
+Info: Command: quartus_tlg --tool=hssi_support_logic --read_settings_files=on --write_settings_files=off --skip_quick_elaboration mul_logic -c mul_logic
+Info: Loading c:/altera_pro/26.1/quartus/common/tcl/internal/qtlg_dr_tool_script.tcl
+Info: Loading c:/altera_pro/26.1/quartus/common/tcl/internal/qtlg_ds_tool_script.tcl
+Info: Loading c:/altera_pro/26.1/quartus/common/tcl/internal/qtlg_hssi_ip_tool_script.tcl
+Info: Launching tool main function hssi_support_logictool_main
+Info: Quartus Prime Logic Generation Tool was successful. 0 errors, 0 warnings
+    Info: Peak virtual memory: 446 megabytes
+    Info: Processing ended: Thu Dec 10 16:21:11 2026
+    Info: Elapsed time: 00:00:02
+    Info: System process ID: 14416
+Info: Run task: Analysis & Synthesis
+Info: *******************************************************************
+Info: Running Quartus Prime Synthesis
+    Info: Version 26.1.0 Build 110 03/26/2026 SC Pro Edition
+    Info: Processing started: Thu Dec 10 16:21:13 2026
+    Info: System process ID: 34064
+Info: Command: quartus_syn --read_settings_files=on --write_settings_files=off mul_logic -c mul_logic
+Info: qis_default_flow_script.tcl version: #1
+Info: Initializing Synthesis...
+Info: Project = "mul_logic"
+Info: Revision = "mul_logic"
+Info (21958): Initialized Quartus Message Database
+Info: Analyzing source files
+Critical Warning (20759): Use the Reset Release IP in Agilex 3 designs to ensure a successful configuration. For more information about the Reset Release IP, refer to the Configuration User Guide.
+Info: Elaborating from top-level entity "mul_logic"
+Info: Found 1 design entities
+Info: There are 1 partitions after elaboration.
+Info: Running rule checking for Agilex5 protocol IPs...
+Info: DA report generation in native DNI mode
+Info (21615): Running Design Assistant Rules for snapshot 'partitioned'
+Info: No waiver waived any violations
+Info (22360): Design Assistant Results: 28 of 29 enabled rules passed, and 1 rules was disabled, in snapshot 'partitioned'
+Info (21660): Design Assistant Results: 0 of 19 Critical severity rules issued violations in snapshot 'partitioned'
+Warning (21620): Design Assistant Results: 1 of 1 High severity rules issued violations in snapshot 'partitioned'. Please refer to DRC report '/work/mul/mul_logic.drc.partitioned.rpt' for more information
+Info (21621): Design Assistant Results: 0 of 1 Medium severity rules issued violations in snapshot 'partitioned'
+Info (21622): Design Assistant Results: 0 of 8 Low severity rules issued violations in snapshot 'partitioned'
+Info: Synthesizing partition "root_partition"
+Info (20192): Inferred optimized multiplier from the following logic: "mult_0" 
+Info (21057): Implemented 737 device resources after synthesis - the final resource count might be different
+    Info (21058): Implemented 49 input pins
+    Info (21059): Implemented 48 output pins
+    Info (21061): Implemented 640 logic cells
+Info: Successfully synthesized partition
+Info: Saving post-synthesis snapshots for 1 partition(s)
+Info (21615): Running Design Assistant Rules for snapshot 'synthesized'
+Info: No waiver waived any violations
+Info (22360): Design Assistant Results: 13 of 13 enabled rules passed, and 7 rules was disabled, in snapshot 'synthesized'
+Info (21661): Design Assistant Results: 0 of 1 High severity rules issued violations in snapshot 'synthesized'
+Info (21621): Design Assistant Results: 0 of 6 Medium severity rules issued violations in snapshot 'synthesized'
+Info (21622): Design Assistant Results: 0 of 6 Low severity rules issued violations in snapshot 'synthesized'
+Info: Quartus Prime Synthesis was successful. 0 errors, 1 warning
+    Info: Peak virtual memory: 824 megabytes
+    Info: Processing ended: Thu Dec 10 16:21:22 2026
+    Info: Elapsed time: 00:00:09
+    Info: System process ID: 34064
+Info: Run task: Fitter
+Info (20030): Parallel compilation is enabled and will use 16 of the 16 processors detected
+Info: *******************************************************************
+Info: Running Quartus Prime Fitter
+    Info: Version 26.1.0 Build 110 03/26/2026 SC Pro Edition
+    Info: Processing started: Thu Dec 10 16:21:24 2026
+    Info: System process ID: 32944
+Info: Command: quartus_fit --read_settings_files=on --write_settings_files=off mul_logic -c mul_logic
+Info: qfit2_default_script.tcl version: #1
+Info: Project  = mul_logic
+Info: Revision = mul_logic
+Info (16677): Loading synthesized database.
+Info (16734): Loading "synthesized" snapshot for partition "root_partition".
+Info (16678): Successfully loaded synthesized database: elapsed time is 00:00:03.
+Info (119006): Selected device A3CW100BM16AE6S for design "mul_logic"
+Info (21076): High junction temperature operating condition is not set. Assuming a default value of '100'.
+Info (21076): Low junction temperature operating condition is not set. Assuming a default value of '0'.
+Info (171004): Fitter is performing a Standard Fit compilation using maximum Fitter effort to optimize design performance
+Info (21076): High junction temperature operating condition is not set. Assuming a default value of '100'.
+Info (21076): Low junction temperature operating condition is not set. Assuming a default value of '0'.
+Info (12262): Starting Fitter periphery placement operations
+Info (12290): Loading the periphery placement data.
+Info (12291): Periphery placement data loaded: elapsed time is 00:00:22
+Info (12627): Pin ~ALTERA_AS_DATA1~ is reserved at location AK9
+Info (12627): Pin ~ALTERA_AS_nCSO0,ALTERA_MSEL0~ is reserved at location AH12
+Info (12627): Pin ~ALTERA_AS_DATA2~ is reserved at location AF14
+Info (12627): Pin ~ALTERA_AS_DATA0~ is reserved at location AE10
+Info (12627): Pin ~ALTERA_AS_CLK~ is reserved at location AH10
+Info (12627): Pin ~ALTERA_AS_nCSO2,ALTERA_MSEL1~ is reserved at location AK10
+Info (12627): Pin ~ALTERA_AS_nCSO1,ALTERA_MSEL2~ is reserved at location AJ9
+Info (12627): Pin ~ALTERA_AS_DATA3~ is reserved at location AG14
+Info (12627): Pin ~ALTERA_AS_nCSO3~ is reserved at location AF13
+Info (12627): Pin ~ALTERA_AS_nRST~ is reserved at location AG13
+Warning (25315): Some pins are missing drive strength (current strength), termination and/or slew rate assignments. Refer to the I/O Assignment Warnings report for details.
+Critical Warning (15714): Some pins are missing I/O Standard assignments. Refer to the I/O Assignment Warnings report for details.
+Critical Warning (12677): No exact pin location assignment(s) for 1 pins of 1 total pins. For the list of pins please refer to the I/O Assignment Warnings table in the fitter report
+Info (16210): Plan updated with currently enabled project assignments.
+Info (12295): Periphery placement of all unplaced cells complete: elapsed time is 00:00:00
+Info (19539): Reading the HDL-embedded SDC files elapsed 00:00:00.
+Info (332104): Reading SDC File: 'mul_logic.sdc'
+Info (19449): Reading SDC files elapsed 00:00:00.
+Info (332143): No user constrained clock uncertainty found in the design. Calling "derive_clock_uncertainty"
+Info (332123): Deriving Clock Uncertainty. Please refer to report_sdc in the Timing Analyzer to see clock uncertainties.
+Info (332129): Detected timing requirements -- optimizing circuit to achieve only the specified requirements
+Info (332111): Found 1 clocks
+    Info (332111):   Period   Clock Name
+    Info (332111): ======== ============
+    Info (332111):    1.500          clk
+Info (176233): Starting register packing
+Info (176235): Finished register packing
+    Extra Info (176219): No registers were packed into other blocks
+Info (20273): Intermediate fitter snapshots will not be committed because ENABLE_INTERMEDIATE_SNAPSHOTS QSF assignment is disabled during compilation.
+Info (21624): Not running Design Assistant in plan stage because there is no enabled rule to check
+Info (12517): Periphery placement operations ending: elapsed time is 00:01:05
+Info (11165): Fitter preparation operations ending: elapsed time is 00:00:43
+Info (18252): The Fitter is using Physical Synthesis.
+Info (18258): Fitter Physical Synthesis operations beginning
+Info (18259): Fitter Physical Synthesis operations ending: elapsed time is 00:00:05
+Info (11178): Promoted 1 clock 
+    Info (18386): clk (96 fanout) drives clock sector (1, 0)
+Info (22300): Design uses Placement Effort Multiplier = 0.8.
+Info (170189): Fitter placement preparation operations beginning
+Info (11888): Total time spent on timing analysis during Physical Synthesis is 0.00 seconds.
+Info (22300): Design uses Placement Effort Multiplier = 0.8.
+Info (170191): Fitter placement operations beginning
+Info (170137): Fitter placement was successful
+Info (170192): Fitter placement operations ending: elapsed time is 00:00:02
+Info (11888): Total time spent on timing analysis during Placement is 0.00 seconds.
+Info (21624): Not running Design Assistant in place stage because there is no enabled rule to check
+Info (22300): Design uses Placement Effort Multiplier = 0.8.
+Info (170193): Fitter routing operations beginning
+Info (20215): Router estimated peak short interconnect demand : 0% of right directional wire in region X0_Y0 to X11_Y7
+    Info (20265): Estimated peak short right directional wire demand : 0% in region X0_Y0 to X11_Y7
+    Info (20265): Estimated peak short left directional wire demand : 0% in region X0_Y0 to X11_Y7
+    Info (20265): Estimated peak short up directional wire demand : 0% in region X0_Y0 to X11_Y7
+    Info (20265): Estimated peak short down directional wire demand : 0% in region X0_Y0 to X11_Y7
+Info (20215): Router estimated peak long high speed interconnect demand : 48% of right directional wire in region X60_Y32 to X71_Y39
+    Info (20265): Estimated peak long high speed right directional wire demand : 48% in region X60_Y32 to X71_Y39
+    Info (20265): Estimated peak long high speed left directional wire demand : 24% in region X72_Y32 to X83_Y39
+    Info (20265): Estimated peak long high speed up directional wire demand : 0% in region X0_Y0 to X11_Y7
+    Info (20265): Estimated peak long high speed down directional wire demand : 0% in region X0_Y0 to X11_Y7
+    Info (20315): Note that the router may use short wires to implement long connections at higher delay
+Info (170239): Router is attempting to preserve 0.15 percent of routes from an earlier compilation, a user specified Routing Constraints File, or internal routing requirements.
+Info (11888): Total time spent on timing analysis during Routing is 0.03 seconds.
+Info (16607): Fitter routing operations ending: elapsed time is 00:00:10
+Info (17966): Starting Hyper-Retimer operations.
+Info (18914): The Hyper-Retimer was unable to optimize the design due to retiming restrictions. Run Fast Forward Timing Closure Recommendations to see step-by-step suggestions for design changes and show the estimated performance improvement from making these changes.
+Info (17968): Completed Hyper-Retimer operations.
+Info (18821): Fitter Hyper-Retimer operations ending: elapsed time is 00:00:00
+Info (21076): High junction temperature operating condition is not set. Assuming a default value of '100'.
+Info (21076): Low junction temperature operating condition is not set. Assuming a default value of '0'.
+Info (18258): Fitter Physical Synthesis operations beginning
+Info (18259): Fitter Physical Synthesis operations ending: elapsed time is 00:00:00
+Info (24604): Global preservation of unused transceiver channels is enabled. All unused transceiver channels will be preserved.
+Info (16557): Fitter post-fit operations ending: elapsed time is 00:00:11
+Info (20274): Successfully committed final database.
+Info (21624): Not running Design Assistant in finalize stage because there is no enabled rule to check
+Info: Quartus Prime Fitter was successful. 0 errors, 3 warnings
+    Info: Peak virtual memory: 4344 megabytes
+    Info: Processing ended: Thu Dec 10 16:23:23 2026
+    Info: Elapsed time: 00:01:59
+    Info: System process ID: 32944
+Info: Run task: Timing Analysis (Signoff)
+Info (20030): Parallel compilation is enabled and will use 16 of the 16 processors detected
+Info: *******************************************************************
+Info: Running Quartus Prime Timing Analyzer
+    Info: Version 26.1.0 Build 110 03/26/2026 SC Pro Edition
+    Info: Processing started: Thu Dec 10 16:23:25 2026
+    Info: System process ID: 33524
+Info: Command: quartus_sta mul_logic -c mul_logic --mode=finalize
+Info: qsta_default_script.tcl version: #1
+Info (16677): Loading final database.
+Info (16734): Loading "final" snapshot for partition "root_partition".
+Info (16678): Successfully loaded final database: elapsed time is 00:00:03.
+Info (21076): High junction temperature operating condition is not set. Assuming a default value of '100'.
+Info (21076): Low junction temperature operating condition is not set. Assuming a default value of '0'.
+Info (19539): Reading the HDL-embedded SDC files elapsed 00:00:00.
+Info (332104): Reading SDC File: 'mul_logic.sdc'
+Info (19449): Reading SDC files elapsed 00:00:00.
+Info (332143): No user constrained clock uncertainty found in the design. Calling "derive_clock_uncertainty"
+Info (332123): Deriving Clock Uncertainty. Please refer to report_sdc in the Timing Analyzer to see clock uncertainties.
+Info: Found TIMING_ANALYZER_REPORT_SCRIPT_INCLUDE_DEFAULT_ANALYSIS = ON
+Info (332146): Worst-case setup slack is 0.840
+    Info (332119):     Slack       End Point TNS Failing End Points      Clock Worst-Case Operating Conditions 
+    Info (332119): ========= =================== ========= ========== ===================== 
+    Info (332119):     0.840               0.000         0        clk    Slow fix5 0C Model 
+Info (332146): Worst-case hold slack is 0.100
+    Info (332119):     Slack       End Point TNS Failing End Points      Clock Worst-Case Operating Conditions 
+    Info (332119): ========= =================== ========= ========== ===================== 
+    Info (332119):     0.100               0.000         0        clk    Fast fix5 0C Model 
+Info (332140): No Recovery paths to report
+Info (332140): No Removal paths to report
+Info (332140): No Setup paths to report
+Info (332140): No Recovery paths to report
+Critical Warning (332148): Timing requirements not met
+    Info (19062): For recommendations on closing timing for HyperFlex architectures, run Fast Forward Timing Closure Recommendations in the Compilation Dashboard.
+Info (332146): Worst-case minimum pulse width slack is -0.910
+    Info (332119):     Slack       End Point TNS Failing End Points      Clock Worst-Case Operating Conditions 
+    Info (332119): ========= =================== ========= ========== ===================== 
+    Info (332119):    -0.910             -87.360        96        clk  Slow fix5 100C Model 
+Info (332102): Design is not fully constrained for setup requirements
+Info (332102): Design is not fully constrained for hold requirements
+Info (21615): Running Design Assistant Rules for snapshot 'final'
+Info: No waiver waived any violations
+Info (22360): Design Assistant Results: 72 of 73 enabled rules passed, and 10 rules was disabled, in snapshot 'final'
+Info (21661): Design Assistant Results: 0 of 34 High severity rules issued violations in snapshot 'final'
+Info (21621): Design Assistant Results: 1 of 25 Medium severity rules issued violations in snapshot 'final'. Please refer to DRC report '/work/mul/mul_logic.tq.drc.signoff.rpt' for more information
+Info (21622): Design Assistant Results: 0 of 14 Low severity rules issued violations in snapshot 'final'
+Info: Quartus Prime Timing Analyzer was successful. 0 errors, 1 warning
+    Info: Peak virtual memory: 930 megabytes
+    Info: Processing ended: Thu Dec 10 16:23:32 2026
+    Info: Elapsed time: 00:00:07
+    Info: System process ID: 33524
+Info: Run task: Assembler (Generate programming files)
+Info: *******************************************************************
+Info: Running Quartus Prime Assembler
+    Info: Version 26.1.0 Build 110 03/26/2026 SC Pro Edition
+    Info: Processing started: Thu Dec 10 16:23:34 2026
+    Info: System process ID: 18376
+Info: Command: quartus_asm --read_settings_files=on --write_settings_files=off mul_logic -c mul_logic
+Info (16677): Loading final database.
+Info (16734): Loading "final" snapshot for partition "root_partition".
+Info (16678): Successfully loaded final database: elapsed time is 00:00:03.
+Critical Warning (25196): A programming file will not be generated because the assembler identified user pins missing pin location assignments. Refer to the I/O Assignment Warnings table in the fitter report for a list of unassigned pins. You can assign these pins in the Pin Planner tool and recompile to allow programming file generation to pass.
+Critical Warning (25207): A programming file will not be generated because the assembler identified some pins have missing I/O Standard assignments. Refer to the I/O Assignment Warnings table in the fitter report for details.
+Info: Quartus Prime Assembler was successful. 0 errors, 2 warnings
+    Info: Peak virtual memory: 942 megabytes
+    Info: Processing ended: Thu Dec 10 16:23:42 2026
+    Info: Elapsed time: 00:00:08
+    Info: System process ID: 18376
+Info (21793): Quartus Prime Full Compilation was successful. 0 errors, 8 warnings
+Info (23030): Evaluation of Tcl script c:/altera_pro/26.1/quartus/common/tcl/internal/qsh_flowengine.tcl was successful
+Info: Quartus Prime Shell was successful. 0 errors, 8 warnings
+    Info: Peak virtual memory: 466 megabytes
+    Info: Processing ended: Thu Dec 10 16:23:46 2026
+    Info: Elapsed time: 00:02:41
+    Info: System process ID: 35228
