@@ -1,0 +1,4 @@
+broken.vhd:10:14:error: no declaration for "b"
+  y <= a and b;
+             ^
+/opt/oss-cad-suite/libexec/ghdl:error: compilation error

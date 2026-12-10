@@ -105,6 +105,13 @@ excerpt) to `tests/fixtures/logs/` with the tool version in the file name,
 and assert the values a person reading the log would expect. Replace user
 paths and hostnames before committing it.
 
+Take the expected values from the log text itself, never from the parser's
+output, and check that the new test fails against the old parser. The
+fixtures cover Vivado 2025.2, Quartus Pro 26.1, Yosys 0.33 and 0.66,
+nextpnr 0.10 (iCE40, ECP5, Gowin) and GHDL, including failing runs (timing
+not met, design too big, syntax and assertion errors). A failing run is worth
+capturing: most parser bugs found so far only showed up there.
+
 ### Adding a new synthesis target
 
 1. Find the Yosys command name — e.g. `synth_ecp5`, `synth_nexus`

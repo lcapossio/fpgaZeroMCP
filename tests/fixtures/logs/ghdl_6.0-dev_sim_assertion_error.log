@@ -1,0 +1,3 @@
+counter_tb.vhd:15:5:@100ns:(report note): count is 10
+counter_tb.vhd:16:5:@100ns:(assertion error): unexpected count
+simulation finished @100ns

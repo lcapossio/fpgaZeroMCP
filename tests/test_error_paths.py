@@ -1244,6 +1244,54 @@ class TestBuildParser:
         assert result["congestion"]["unrouted_nets"] == 5
         assert result["health"]["status"] == "critical"
 
+    def test_yosys_naming_nextpnr_stays_yosys(self) -> None:
+        # Only a line nextpnr prints itself switches a Yosys log to nextpnr.
+        log = (
+            "Yosys 0.40\n"
+            "1. Executing Verilog-2005 frontend: top.v\n"
+            "2. Executing JSON backend.\n"
+            "Writing build/nextpnr_in.json\n"
+        )
+        result = parse_build_log(log)
+        assert result["tool"] == "yosys"
+        assert result["phase"] == "yosys_write_output"
+
+    def test_yosys_library_read_is_not_design_read(self) -> None:
+        log = (
+            "Yosys 0.40\n"
+            "1. Executing Verilog-2005 frontend: top.v\n"
+            "2. Executing SYNTH_ICE40 pass.\n"
+            "2.1. Executing Verilog-2005 frontend: cells_sim.v\n"
+            "Parsing Verilog input from `cells_sim.v' to AST representation.\n"
+        )
+        result = parse_build_log(log)
+        assert result["phase_history"] == ["yosys_read_design", "yosys_synthesis"]
+
+    def test_second_yosys_run_restarts_phases(self) -> None:
+        log = (
+            "Yosys 0.40\n"
+            "1. Executing Verilog-2005 frontend: a.v\n"
+            "2. Executing JSON backend.\n"
+            "Yosys 0.40\n"
+            "1. Executing Verilog-2005 frontend: b.v\n"
+            "2. Executing SYNTH_ICE40 pass.\n"
+        )
+        result = parse_build_log(log)
+        assert result["phase"] == "yosys_synthesis"
+
+    def test_vivado_summary_table_hold_not_analysed(self) -> None:
+        log = (
+            "Vivado v2024.1\n"
+            "    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints"
+            "      WHS(ns)      THS(ns)\n"
+            "    -------      -------  ---------------------  -------------------"
+            "      -------      -------\n"
+            "      1.250        0.000                      0                   10"
+            "           NA           NA\n"
+        )
+        result = parse_build_log(log)
+        assert result["slack"] == {"wns_ns": 1.25, "tns_ns": 0.0}
+
     def test_tool_auto_detection(self) -> None:
         assert parse_build_log("Yosys 0.40\n")["tool"] == "yosys"
         assert parse_build_log("Info: Device: ice40\n")["tool"] == "nextpnr"

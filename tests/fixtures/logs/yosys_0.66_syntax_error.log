@@ -1,0 +1,13 @@
+
+ /----------------------------------------------------------------------------\
+ |  yosys -- Yosys Open SYnthesis Suite                                       |
+ |  Copyright (C) 2012 - 2026  Claire Xenia Wolf <claire@yosyshq.com>         |
+ |  Distributed under an ISC-like license, type "license" to see terms        |
+ \----------------------------------------------------------------------------/
+ Yosys 0.66+94 (git sha1 f33cc39a0, Release, Clang /usr/bin/clang++ 18.1.8)
+
+-- Running command `read_verilog syntax_err.v; synth_ice40 -top syntax_err' --
+
+1. Executing Verilog-2005 frontend: syntax_err.v
+Parsing Verilog input from `syntax_err.v' to AST representation.
+syntax_err.v:4: ERROR: syntax error, unexpected TOK_ENDMODULE
