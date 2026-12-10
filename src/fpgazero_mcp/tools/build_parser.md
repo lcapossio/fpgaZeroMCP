@@ -60,8 +60,8 @@ through about 50 phase changes and finish on "elaboration". Nested frontends
 are not counted as reading the design, and only a backend at step depth 1 or
 2 (`3.51. Executing JSON backend`) counts as writing output, not abc9's
 internal XAIGER backend. A new Yosys run in the same log (step `1.` again)
-starts the order over. Within one run, a script that writes output before
-running `synth_*` stays on `write_output` from then on.
+starts the order over, and so does the next top-level command after output
+was written (a `write_rtlil` checkpoint before `synth_*`).
 
 nextpnr placement starts at the placer's own messages (`Info: Placed N
 cells`, `Creating initial analytic placement`, `HeAP Placer`), not at the
@@ -120,8 +120,11 @@ whole design when there are submodules), for example
 | Met (pass/fail) | nextpnr, Quartus |
 
 The nextpnr clock keeps its full quoted name (`clk$SB_IO_IN_$glb_clk`,
-`$glbnet$clk$TRELLIS_IO_IN`, `u_tx.clk`); the last `Max frequency` line (the
-routed result) wins.
+`$glbnet$clk$TRELLIS_IO_IN`, `u_tx.clk`). Each clock's last `Max frequency`
+line (the routed result) counts. Timing is met only if every clock passes;
+`timing.clock` and `timing.fmax_mhz` name a failing clock if there is one, and
+a design with several clocks also gets `timing.clocks`
+(`{"slow": {"fmax_mhz": 56.37, "met": false}, ...}`).
 
 Vivado slack comes from `report_timing_summary`'s Design Timing Summary table
 when the log has one (`slack.wpws_ns` is its pulse width column). The `WNS=`
@@ -131,7 +134,9 @@ table appears.
 Quartus reads both `Worst-case setup slack : X` and Quartus Pro's
 `Worst-case setup slack is X` (likewise hold and minimum pulse width, in
 `timing.min_pulse_width_slack_ns`). `Critical Warning (332148): Timing
-requirements not met` sets `timing.met` to false.
+requirements not met` sets `timing.met` to false. These Quartus patterns
+only apply to Quartus logs (or ones whose tool isn't known), so a simulation
+that prints the same words doesn't fail its health check.
 
 ### Congestion
 
@@ -167,7 +172,7 @@ failure (`tb.vhd:16:5:@100ns:(assertion error): ...`) counts as an error.
 |---|---|
 | `ok` | No issues detected |
 | `warning` | Utilization > 80%, tight timing margin (WNS < 0.5 ns) |
-| `critical` | Utilization > 95% (over 100% is reported as "over capacity"), timing violated (WNS < 0, Fmax FAIL, Quartus "Timing requirements not met"), negative pulse width slack, unrouted nets |
+| `critical` | Utilization > 95% (more used than the device has is reported as "over capacity", even when the percentage rounds to 100% or the device has none), timing violated (WNS < 0, any clock's Fmax FAIL, Quartus "Timing requirements not met"), negative hold slack (Quartus hold, Vivado WHS), negative pulse width slack, unrouted nets |
 | `error` | Errors found in log |
 
 ## Usage
@@ -212,3 +217,5 @@ print(parser.result()["phase"])
 parser.feed(more_lines)        # only the new output is parsed
 print(parser.result()["phase"])
 ```
+
+If part of the log is skipped, call `parser.skip()` before feeding what comes after the gap, so a table the earlier text ended inside isn't continued by unrelated lines.

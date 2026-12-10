@@ -155,6 +155,7 @@ class BuildRecord:
                     skipped_to = f.readline()
                     self._parse_skipped += f.tell() - self._parse_offset
                     self._parse_offset = f.tell()
+                    parser.skip()
                     # readline() stops at EOF without a newline when the
                     # writer is mid-line: the rest of that line arrives later
                     # and must be dropped, not parsed as a line of its own.

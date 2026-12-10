@@ -60,10 +60,11 @@ _TOOL_SIGNATURES: list[tuple[str, re.Pattern]] = [
 # Yosys log can echo "-o build/nextpnr.json").
 _FLOW_ORDER = {"ghdl": 0, "yosys": 1, "nextpnr": 2}
 _FLOW_SWITCH: dict[str, re.Pattern] = {
-    "yosys": re.compile(r"^(?:Yosys \d|(?:\d+\.)+ Executing )"),
+    # The banner line is indented: " Yosys 0.66+94 (git sha1 ...)".
+    "yosys": re.compile(r"^(?:\s*Yosys \d|(?:\d+\.)+ Executing )"),
     "nextpnr": re.compile(r"^Info: (?:Pack|Plac|Rout|Device|Using uarch)"),
 }
-_FLOW_SWITCH_FIRST = frozenset("IY0123456789")  # first characters they can match
+_FLOW_SWITCH_FIRST = frozenset(" \tIY0123456789")  # first characters they can match
 
 
 # ---------------------------------------------------------------------------
@@ -246,7 +247,7 @@ _PHASE_LABELS: dict[str, dict[str, str]] = {
 
 _ERROR_PATTERNS: dict[str, re.Pattern] = {
     # Frontend errors carry the source position: "top.v:4: ERROR: syntax error".
-    "yosys": re.compile(r"^(?:\S+:\d+: )?ERROR:", re.M),
+    "yosys": re.compile(r"^(?:.+?:\d+: )?ERROR:", re.M),
     "nextpnr": re.compile(r"^ERROR:|Error:", re.M),
     "vivado": re.compile(r"^ERROR:\s|CRITICAL WARNING:", re.M),
     "quartus": re.compile(r"^Error \(\d+\):", re.M),
@@ -380,9 +381,11 @@ _UTIL_QUARTUS = [
 # Numbers are captured as \d+(?:\.\d*)? rather than [\d.]+ so a sentence-ending
 # period isn't swallowed (Vivado: "Timing Summary WNS=6.361. For the...").
 # The clock is quoted and keeps its full net name: 'clk$SB_IO_IN_$glb_clk'
-# (iCE40), '$glbnet$clk$TRELLIS_IO_IN' (ECP5), 'u_tx.clk' (Gowin).
+# (iCE40), '$glbnet$clk$TRELLIS_IO_IN' (ECP5), 'u_tx.clk' (Gowin). The
+# unquoted form is possessive: backtracking it into [^:]* is quadratic on a
+# long line with no colon.
 _RE_NEXTPNR_FMAX = re.compile(
-    r"Max frequency for clock\s+(?:'([^']*)'|(\w+))[^:]*:\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz"
+    r"Max frequency for clock\s+(?:'([^']*)'|(\w++))[^:]*:\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz"
     r"(?:\s*\((\w+))?"
 )
 _RE_CRITICAL_PATH = re.compile(r"Critical path[^:]*:\s*(\d+(?:\.\d*)?|\.\d+)\s*ns")
@@ -415,7 +418,8 @@ _RE_QUARTUS_NOT_MET = re.compile(
 # row, then the values. It is the signoff number; the "WNS=" lines before it
 # are placer/router estimates (6.667 estimated vs 6.668 reported).
 _RE_VIVADO_SUMMARY_HEADER = re.compile(r"^\s*WNS\(ns\)\s+TNS\(ns\)")
-_RE_VIVADO_SUMMARY_VALUES = re.compile(r"^\s*-?\d+\.\d+\s+-?\d+\.\d+\s")
+# "NA" where a check was not analysed (no setup paths, say).
+_RE_VIVADO_SUMMARY_VALUES = re.compile(r"^\s*(?:-?\d+\.\d+|NA)\s+(?:-?\d+\.\d+|NA)\s")
 # Columns of the values row: WNS TNS (2 counts) WHS THS (2 counts) WPWS ...
 _VIVADO_SUMMARY_COLUMNS = {
     0: "wns_ns",
@@ -488,9 +492,11 @@ _RE_YOSYS_STAT_SECTION = re.compile(r"^=== .+ ===\s*$")
 # older Yosys:
 #    Number of cells:                 69
 #      SB_CARRY                       12
-_RE_YOSYS_CELLS_NEW = re.compile(r"^\s+\d+ (?:cells|submodules)\s*$")
+# ``stat -hierarchy`` prints two counts per row (with and without
+# submodules); the first one is kept.
+_RE_YOSYS_CELLS_NEW = re.compile(r"^\s+\d+(?:\s+\d+)? (?:cells|submodules)\s*$")
 _RE_YOSYS_CELLS_OLD = re.compile(r"^\s+Number of cells:\s+\d+\s*$")
-_RE_YOSYS_TYPE_NEW = re.compile(r"^\s+(\d+)\s{2,}(\S+)\s*$")
+_RE_YOSYS_TYPE_NEW = re.compile(r"^\s+(\d+)(?:\s+\d+)?\s{2,}(\S+)\s*$")
 _RE_YOSYS_TYPE_OLD = re.compile(r"^\s+(\S+)\s+(\d+)\s*$")
 # Bookkeeping cells that aren't hardware.
 _YOSYS_IGNORED_CELLS = frozenset({"$scopeinfo"})
@@ -547,8 +553,11 @@ class _Collector:
     _route_passes: int = 0
     _yosys_depth: int = 0  # nesting of the last numbered Yosys step
     _yosys_rank: int = -1  # furthest Yosys phase reached
-    _stat_state: int = 0  # 0 outside a Yosys stat, 1 in one, 2 in its cell list
+    # 0 outside a Yosys stat, 1 in one, 2/3 in its cell list (new/old layout)
+    _stat_state: int = 0
     _vivado_summary: bool = False  # saw the Design Timing Summary header
+    # nextpnr clock -> (fmax MHz, PASS/FAIL or None), latest report per clock
+    _clocks: dict[str, tuple[float, bool | None]] = field(default_factory=dict)
 
     def _set_phase(self, name: str, line_no: int) -> None:
         prefixed = f"{self.tool}_{name}" if self.tool not in ("unknown",) else name
@@ -604,7 +613,12 @@ def _process_yosys_phase(c: _Collector, line: str, line_no: int) -> None:
         m = _RE_YOSYS_STEP.match(line)
         if m:
             c._yosys_depth = m.group(1).count(".") + 1
-            if m.group(1) == "1":  # step 1 again: another Yosys run starts
+            # Step 1 again: another Yosys run starts. A new top-level command
+            # after output was written (a write_rtlil checkpoint before
+            # synth_*) starts the order over too.
+            if m.group(1) == "1" or (
+                c._yosys_depth == 1 and c._yosys_rank == _YOSYS_RANK["write_output"]
+            ):
                 c._yosys_rank = -1
     for phase_name, pat in _PHASES["yosys"]:
         if pat.search(line):
@@ -641,21 +655,28 @@ def _process_yosys_stat(c: _Collector, line: str) -> None:
         c._stat_state = 1
         c.cell_counts = {}
         return
-    if _RE_YOSYS_CELLS_NEW.match(line) or _RE_YOSYS_CELLS_OLD.match(line):
+    if _RE_YOSYS_CELLS_NEW.match(line):
         c._stat_state = 2
+        return
+    if _RE_YOSYS_CELLS_OLD.match(line):
+        c._stat_state = 3
         return
     if c._stat_state == 2:
         m = _RE_YOSYS_TYPE_NEW.match(line)
-        if m:
-            count, cell = int(m.group(1)), m.group(2)
-        else:
-            m = _RE_YOSYS_TYPE_OLD.match(line)
-            if not m:
-                c._stat_state = 1
-                return
-            cell, count = m.group(1), int(m.group(2))
-        if cell not in _YOSYS_IGNORED_CELLS:
-            c.cell_counts[cell] = count
+        if not m:
+            c._stat_state = 1
+            return
+        count, cell = int(m.group(1)), m.group(2)
+    elif c._stat_state == 3:
+        m = _RE_YOSYS_TYPE_OLD.match(line)
+        if not m:
+            c._stat_state = 1
+            return
+        cell, count = m.group(1), int(m.group(2))
+    else:
+        return
+    if cell not in _YOSYS_IGNORED_CELLS:
+        c.cell_counts[cell] = count
 
 
 def _process_util(c: _Collector, line: str) -> None:
@@ -673,14 +694,35 @@ def _process_util(c: _Collector, line: str) -> None:
                 c.utilization[label] = _make_util(_pi(m.group(1)), _pi(m.group(2)))
 
 
+def _record_nextpnr_clock(
+    c: _Collector, clock: str, fmax: float, passed: bool | None
+) -> None:
+    """nextpnr reports each clock on its own line, once after placement and
+    again after routing. Timing is met only if every clock passes, and a
+    failing clock is the one reported."""
+    c._clocks[clock] = (fmax, passed)
+    failing = next(((n, f) for n, (f, p) in c._clocks.items() if p is False), None)
+    c.timing["clock"], c.timing["fmax_mhz"] = failing or (clock, fmax)
+    verdicts = [p for _, p in c._clocks.values() if p is not None]
+    if verdicts:
+        c.timing["met"] = all(verdicts)
+    if len(c._clocks) > 1:
+        c.timing["clocks"] = {
+            n: {"fmax_mhz": f, **({"met": p} if p is not None else {})}
+            for n, (f, p) in c._clocks.items()
+        }
+
+
 def _process_timing(c: _Collector, line: str) -> None:
     # nextpnr Fmax
     m = _RE_NEXTPNR_FMAX.search(line)
     if m:
-        c.timing["clock"] = m.group(1) if m.group(1) is not None else m.group(2)
-        c.timing["fmax_mhz"] = float(m.group(3))
-        if m.group(4):
-            c.timing["met"] = m.group(4).upper() == "PASS"
+        _record_nextpnr_clock(
+            c,
+            m.group(1) if m.group(1) is not None else m.group(2),
+            float(m.group(3)),
+            m.group(4).upper() == "PASS" if m.group(4) else None,
+        )
         return
 
     if c.tool == "quartus" and _RE_QUARTUS_NOT_MET.search(line):
@@ -693,25 +735,27 @@ def _process_timing(c: _Collector, line: str) -> None:
         c.timing["critical_path_ns"] = float(m.group(1))
         return
 
-    # Quartus Restricted Fmax (before regular)
-    m = _RE_QUARTUS_RESTRICTED_FMAX.search(line)
-    if m:
-        c.timing["restricted_fmax_mhz"] = float(m.group(1))
-        return
-
-    # Fmax (Vivado or Quartus regular)
     if c.tool in ("vivado", "unknown"):
         m = _RE_VIVADO_FMAX.search(line)
         if m:
             c.timing["fmax_mhz"] = float(m.group(1))
             return
-    if c.tool in ("quartus", "unknown"):
-        m = _RE_QUARTUS_FMAX.search(line)
-        if m:
-            c.timing["fmax_mhz"] = float(m.group(1))
-            return
 
-    # Quartus setup/hold slack
+    # Quartus wording; other tools' logs can quote it (a simulation report).
+    if c.tool not in ("quartus", "unknown"):
+        return
+
+    # Restricted Fmax (before regular)
+    m = _RE_QUARTUS_RESTRICTED_FMAX.search(line)
+    if m:
+        c.timing["restricted_fmax_mhz"] = float(m.group(1))
+        return
+    m = _RE_QUARTUS_FMAX.search(line)
+    if m:
+        c.timing["fmax_mhz"] = float(m.group(1))
+        return
+
+    # Setup/hold slack
     m = _RE_QUARTUS_SETUP_SLACK.search(line)
     if m:
         c.timing["setup_slack_ns"] = float(m.group(1))
@@ -858,6 +902,14 @@ class BuildLogParser:
                     pass
             self._lines += 1
 
+    def skip(self) -> None:
+        """Note that part of the log was skipped and the next chunk does not
+        follow the last one: a table or list the head ended inside is not
+        continued by whatever comes after the gap."""
+        c = self._c
+        c._stat_state = 0
+        c._vivado_summary = False
+
     def result(self) -> dict:
         """Structured results for everything fed so far."""
         c = self._c
@@ -948,7 +1000,9 @@ def _assess_health(
     # High utilization
     for res, data in utilization.items():
         pct = data.get("pct", 0)
-        if pct > 100:
+        # used > total, not pct > 100: 1/0 has no percentage and 24289/24288
+        # rounds to 100.0, yet neither fits.
+        if data.get("used", 0) > data.get("total", 0):
             status = "critical" if status != "error" else status
             concerns.append(
                 f"{res} utilization at {pct}% ({data['used']}/{data['total']})"
@@ -985,11 +1039,11 @@ def _assess_health(
             status = "warning"
         concerns.append(f"Setup slack = {setup_slack} ns — very tight margin")
 
-    # Timing — Quartus hold slack
-    hold_slack = timing.get("hold_slack_ns")
-    if hold_slack is not None and hold_slack < 0:
-        status = "critical" if status != "error" else status
-        concerns.append(f"Hold slack = {hold_slack} ns — hold violation")
+    # Hold slack (Quartus worst-case hold, Vivado WHS)
+    for hold_slack in (timing.get("hold_slack_ns"), slack.get("whs_ns")):
+        if hold_slack is not None and hold_slack < 0:
+            status = "critical" if status != "error" else status
+            concerns.append(f"Hold slack = {hold_slack} ns — hold violation")
 
     # Pulse width (Quartus minimum pulse width, Vivado WPWS)
     for pws in (timing.get("min_pulse_width_slack_ns"), slack.get("wpws_ns")):
