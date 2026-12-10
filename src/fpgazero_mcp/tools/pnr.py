@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import glob as _glob
 import hashlib
 import os
@@ -116,9 +117,10 @@ def _try_lock_file(fd: int) -> bool:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return False  # held by another build
-    # Any other OSError (EOPNOTSUPP, ENOLCK) means this filesystem can't
-    # lock at all; the caller decides, rather than waiting for a holder
-    # that does not exist.
+    except OSError as exc:
+        if exc.errno == errno.ENOLCK:
+            return False  # out of lock resources for now: retry
+        raise  # e.g. EOPNOTSUPP: this filesystem can't lock at all
     return True
 
 
@@ -166,22 +168,21 @@ def _work_dir_lock(work_dir: str, wait_s: float) -> Iterator[str | None]:
             yield f"Could not lock work_dir ({_WORK_DIR_LOCK_NAME}): {exc}"
             return
         try:
-            file_locked = True
             try:
                 while not _try_lock_file(fd):
                     if time.monotonic() >= deadline:
                         yield busy
                         return
                     time.sleep(0.05)
-            except OSError:
-                # No file locking on this filesystem: only builds in this
-                # server are serialized (by the thread lock).
-                file_locked = False
+            except OSError as exc:
+                # The filesystem can't lock. As above, the thread lock alone
+                # would let another server build here at the same time.
+                yield f"Could not lock work_dir ({_WORK_DIR_LOCK_NAME}): {exc}"
+                return
             try:
                 yield None
             finally:
-                if file_locked:
-                    _unlock_file(fd)
+                _unlock_file(fd)
         finally:
             os.close(fd)
     finally:

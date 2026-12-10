@@ -89,6 +89,41 @@ def test_listed_header_is_compiled_in_listed_order(monkeypatch, scratch_dir) -> 
     assert staged == [True]
 
 
+def test_listed_header_dir_stays_behind_later_source_dirs(
+    monkeypatch, scratch_dir
+) -> None:
+    """config/defs.h, src/top.v, lib/other.v: top.v's `include "cfg.h" must
+    find lib/cfg.h before config/cfg.h, as when headers were not compiled.
+    Putting config/ first turned a real FAIL into PASS."""
+    from fpgazero_mcp.tools.formal import formal_verify
+
+    proj = _project(
+        scratch_dir,
+        {
+            "config/defs.h": "",
+            "config/cfg.h": "",
+            "lib/cfg.h": "`define CHECK\n",
+            "src/top.v": '`include "cfg.h"\nmodule top; endmodule\n',
+            "lib/other.v": "module other; endmodule\n",
+        },
+        "config/defs.h\nsrc/top.v\nlib/other.v\n",
+    )
+    cap: dict = {}
+    _fake_sby(monkeypatch, _SBY_PASS, cap)
+    formal_verify(project_dir=str(proj), top_module="top")
+
+    def real(p) -> str:
+        return os.path.normcase(os.path.realpath(p))
+
+    for line in cap["sby"].splitlines():
+        if line.startswith("read ") and line.split()[-1] == "top.v":
+            order = [real(w[2:]) for w in line.split() if w.startswith("-I")]
+            break
+    else:
+        raise AssertionError(cap["sby"])
+    assert order.index(real(proj / "lib")) < order.index(real(proj / "config"))
+
+
 def test_flattened_caret_pattern_clash_is_refused(monkeypatch, scratch_dir) -> None:
     from fpgazero_mcp.tools.formal import formal_verify
 
@@ -455,9 +490,11 @@ def test_short_groups_that_do_not(arg) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
-def test_filesystem_without_flock_does_not_wait_for_a_phantom_holder(
+def test_filesystem_without_flock_fails_fast_instead_of_running_unguarded(
     monkeypatch, scratch_dir
 ) -> None:
+    """Without the file lock another server could build in the same
+    work_dir, so the build is refused (promptly, not after the timeout)."""
     import errno
     import fcntl
 
@@ -471,8 +508,36 @@ def test_filesystem_without_flock_does_not_wait_for_a_phantom_holder(
     monkeypatch.setattr(fcntl, "flock", unsupported)
     t0 = time.monotonic()
     with pnr._work_dir_lock(str(scratch_dir), 5) as lock_err:
-        assert lock_err is None
+        assert lock_err and "Could not lock work_dir" in lock_err
     assert time.monotonic() - t0 < 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+def test_transient_enolck_is_retried_not_skipped(monkeypatch, scratch_dir) -> None:
+    import errno
+    import fcntl
+
+    from fpgazero_mcp.tools import pnr
+
+    real_flock = fcntl.flock
+    calls = {"n": 0}
+
+    def flaky(fd, op):
+        if not op & fcntl.LOCK_UN:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise OSError(errno.ENOLCK, "No locks available")
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", flaky)
+    with pnr._work_dir_lock(str(scratch_dir), 5) as lock_err:
+        assert lock_err is None
+    assert calls["n"] == 3
+
+    # Still failing at the deadline: refused as busy, never run unlocked.
+    calls["n"] = -1000
+    with pnr._work_dir_lock(str(scratch_dir), 0.2) as lock_err:
+        assert lock_err and "busy" in lock_err
 
 
 # --- programming --------------------------------------------------------------

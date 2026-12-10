@@ -457,7 +457,14 @@ def formal_verify(
         if project_dir:
             own_dirs = [[os.path.abspath(os.path.dirname(p))] for p in src_paths]
             inc_dirs.append(os.path.abspath(project_dir))
-            inc_dirs.extend(d for (d,) in own_dirs)
+            # A listed header's directory goes last (below), as when headers
+            # were not compiled: here it could precede a later source's
+            # directory and change which same-named header that source gets.
+            inc_dirs.extend(
+                d
+                for p, (d,) in zip(src_paths, own_dirs)
+                if not p.lower().endswith(_HEADER_EXTS)
+            )
         inc_dirs.extend(listed_header_dirs)
         inc_dirs = list(dict.fromkeys(inc_dirs))
 

@@ -174,9 +174,9 @@ dies), and covers Vivado builds as well as nextpnr ones. Time spent waiting
 for the directory counts against the build's `timeout`: a build that waits
 its whole `timeout` fails with `error_code: "timeout"`, and one that gets the
 lock later has only the remaining time to run. If the lock file cannot be
-created at all, the build fails with a `timeout` error that names the cause.
-On a filesystem without file locking, only builds within one server process
-are serialized. A previous routed file is removed only once this run is about
+created or locked at all (a filesystem without file locking), the build fails
+with a `timeout` error that names the cause rather than run unguarded; a
+transient `ENOLCK` is retried like a busy lock. A previous routed file is removed only once this run is about
 to route, so a run that times out earlier leaves it in place.
 Use a separate `work_dir` per concurrent build.
 
