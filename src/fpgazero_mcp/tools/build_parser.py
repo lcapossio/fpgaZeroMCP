@@ -61,7 +61,7 @@ _TOOL_SIGNATURES: list[tuple[str, re.Pattern]] = [
 _FLOW_ORDER = {"ghdl": 0, "yosys": 1, "nextpnr": 2}
 _FLOW_SWITCH: dict[str, re.Pattern] = {
     # The banner line is indented: " Yosys 0.66+94 (git sha1 ...)".
-    "yosys": re.compile(r"^(?:\s*Yosys \d|(?:\d+\.)+ Executing )"),
+    "yosys": re.compile(r"^(?:\s*Yosys \d+\.\d+\S* \(|(?:\d+\.)+ Executing )"),
     "nextpnr": re.compile(r"^Info: (?:Pack|Plac|Rout|Device|Using uarch)"),
 }
 _FLOW_SWITCH_FIRST = frozenset(" \tIY0123456789")  # first characters they can match
@@ -247,7 +247,8 @@ _PHASE_LABELS: dict[str, dict[str, str]] = {
 
 _ERROR_PATTERNS: dict[str, re.Pattern] = {
     # Frontend errors carry the source position: "top.v:4: ERROR: syntax error".
-    "yosys": re.compile(r"^(?:.+?:\d+: )?ERROR:", re.M),
+    # "-- Running command `...`" echoes a script line, not a diagnostic.
+    "yosys": re.compile(r"^(?!-- )(?:.+?:\d+: )?ERROR:", re.M),
     "nextpnr": re.compile(r"^ERROR:|Error:", re.M),
     "vivado": re.compile(r"^ERROR:\s|CRITICAL WARNING:", re.M),
     "quartus": re.compile(r"^Error \(\d+\):", re.M),
@@ -385,7 +386,7 @@ _UTIL_QUARTUS = [
 # unquoted form is possessive: backtracking it into [^:]* is quadratic on a
 # long line with no colon.
 _RE_NEXTPNR_FMAX = re.compile(
-    r"Max frequency for clock\s+(?:'([^']*)'|(\w++))[^:]*:\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz"
+    r"Max frequency for clock\s+(?:'(.*?)'\s*|(\w++)[^:]*):\s*(\d+(?:\.\d*)?|\.\d+)\s*MHz"
     r"(?:\s*\((\w+))?"
 )
 _RE_CRITICAL_PATH = re.compile(r"Critical path[^:]*:\s*(\d+(?:\.\d*)?|\.\d+)\s*ns")
@@ -494,9 +495,9 @@ _RE_YOSYS_STAT_SECTION = re.compile(r"^=== .+ ===\s*$")
 #      SB_CARRY                       12
 # ``stat -hierarchy`` prints two counts per row (with and without
 # submodules); the first one is kept.
-_RE_YOSYS_CELLS_NEW = re.compile(r"^\s+\d+(?:\s+\d+)? (?:cells|submodules)\s*$")
+_RE_YOSYS_CELLS_NEW = re.compile(r"^\s+\d+(?:\s+(?:\d+|-))? (?:cells|submodules)\s*$")
 _RE_YOSYS_CELLS_OLD = re.compile(r"^\s+Number of cells:\s+\d+\s*$")
-_RE_YOSYS_TYPE_NEW = re.compile(r"^\s+(\d+)(?:\s+\d+)?\s{2,}(\S+)\s*$")
+_RE_YOSYS_TYPE_NEW = re.compile(r"^\s+(\d+)(?:\s+(?:\d+|-))?\s{2,}(\S+)\s*$")
 _RE_YOSYS_TYPE_OLD = re.compile(r"^\s+(\S+)\s+(\d+)\s*$")
 # Bookkeeping cells that aren't hardware.
 _YOSYS_IGNORED_CELLS = frozenset({"$scopeinfo"})
@@ -706,6 +707,8 @@ def _record_nextpnr_clock(
     verdicts = [p for _, p in c._clocks.values() if p is not None]
     if verdicts:
         c.timing["met"] = all(verdicts)
+    else:
+        c.timing.pop("met", None)
     if len(c._clocks) > 1:
         c.timing["clocks"] = {
             n: {"fmax_mhz": f, **({"met": p} if p is not None else {})}
@@ -735,6 +738,14 @@ def _process_timing(c: _Collector, line: str) -> None:
         c.timing["critical_path_ns"] = float(m.group(1))
         return
 
+    # Quartus Restricted Fmax, before the plain Fmax patterns (Vivado's
+    # included) that would also match it.
+    if c.tool in ("quartus", "unknown"):
+        m = _RE_QUARTUS_RESTRICTED_FMAX.search(line)
+        if m:
+            c.timing["restricted_fmax_mhz"] = float(m.group(1))
+            return
+
     if c.tool in ("vivado", "unknown"):
         m = _RE_VIVADO_FMAX.search(line)
         if m:
@@ -743,12 +754,6 @@ def _process_timing(c: _Collector, line: str) -> None:
 
     # Quartus wording; other tools' logs can quote it (a simulation report).
     if c.tool not in ("quartus", "unknown"):
-        return
-
-    # Restricted Fmax (before regular)
-    m = _RE_QUARTUS_RESTRICTED_FMAX.search(line)
-    if m:
-        c.timing["restricted_fmax_mhz"] = float(m.group(1))
         return
     m = _RE_QUARTUS_FMAX.search(line)
     if m:
@@ -781,8 +786,10 @@ def _process_slack(c: _Collector, line: str) -> None:
                 for col, key in _VIVADO_SUMMARY_COLUMNS.items():
                     try:
                         c.slack[key] = float(values[col])
-                    except (IndexError, ValueError):  # "NA": not analysed
-                        pass
+                    except (IndexError, ValueError):
+                        # "NA": not analysed. The table is the signoff
+                        # result, so an earlier estimate doesn't stand.
+                        c.slack.pop(key, None)
             elif not re.match(r"\s*(?:-{3,}|$)", line):
                 c._vivado_summary = False  # not the table after all
             return
@@ -950,6 +957,10 @@ class BuildLogParser:
         }
         if c.timing:
             result["timing"] = dict(c.timing)
+            if "clocks" in c.timing:
+                result["timing"]["clocks"] = {
+                    k: dict(v) for k, v in c.timing["clocks"].items()
+                }
         if c.slack:
             result["slack"] = dict(c.slack)
         if c.congestion:

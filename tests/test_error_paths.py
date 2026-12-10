@@ -1427,6 +1427,79 @@ class TestBuildParser:
         p.feed("    wires 42\n")
         assert "cell_counts" not in p.result()
 
+    def test_ghdl_output_mentioning_yosys_stays_ghdl(self) -> None:
+        log = (
+            "ghdl -r tb\n"
+            "  Yosys 0.66 or newer is supported\n"
+            "tb.vhd:16:5:@100ns:(assertion error): unexpected count\n"
+        )
+        result = parse_build_log(log)
+        assert result["tool"] == "ghdl"
+        assert result["errors"] == 1
+
+    def test_nextpnr_clock_name_with_quote(self) -> None:
+        log = (
+            "Info: Device utilisation:\n"
+            "Warning: Max frequency for clock 'pll'a': 55.00 MHz (FAIL at 100.00 MHz)\n"
+            "Info: Max frequency for clock 'pll'b': 110.00 MHz (PASS at 100.00 MHz)\n"
+        )
+        timing = parse_build_log(log)["timing"]
+        assert timing["met"] is False
+        assert timing["clock"] == "pll'a"
+
+    def test_nextpnr_latest_report_without_verdict(self) -> None:
+        log = (
+            "Info: Device utilisation:\n"
+            "Warning: Max frequency for clock 'clk': 80.00 MHz (FAIL at 100.00 MHz)\n"
+            "Info: Max frequency for clock 'clk': 110.00 MHz\n"
+        )
+        timing = parse_build_log(log)["timing"]
+        assert timing == {"clock": "clk", "fmax_mhz": 110.0}
+
+    def test_nextpnr_result_clocks_are_copies(self) -> None:
+        from fpgazero_mcp.tools.build_parser import BuildLogParser
+
+        p = BuildLogParser()
+        p.feed(
+            "Info: Device utilisation:\n"
+            "Warning: Max frequency for clock 'a': 50.00 MHz (FAIL at 100.00 MHz)\n"
+            "Info: Max frequency for clock 'b': 150.00 MHz (PASS at 100.00 MHz)\n"
+        )
+        p.result()["timing"]["clocks"]["a"]["met"] = True
+        assert p.result()["timing"]["clocks"]["a"]["met"] is False
+
+    def test_vivado_na_signoff_clears_estimate(self) -> None:
+        log = (
+            "Vivado v2025.2\nINFO: [Route 35-57] Estimated Timing Summary | WNS=1.0"
+            " | TNS=0.000 | WHS=-0.200 | THS=-0.400 |\n"
+            + self._VIVADO_SUMMARY.split("\n", 1)[1]
+            + "  NA  NA  0  0  NA  NA  0  0  1.500  0.000  0  10\n"
+        )
+        result = parse_build_log(log)
+        assert result["slack"] == {"wpws_ns": 1.5}
+        assert result["health"]["status"] == "ok"
+
+    def test_yosys_stat_hierarchy_dash_for_zero(self) -> None:
+        log = (
+            "Yosys 0.66\n"
+            "5. Printing statistics.\n"
+            "=== design hierarchy ===\n"
+            "        4        1 cells\n"
+            "        3        -   $and\n"
+            "        1        1   $not\n"
+        )
+        assert parse_build_log(log)["cell_counts"] == {"$and": 3, "$not": 1}
+
+    def test_yosys_command_echo_is_not_an_error(self) -> None:
+        log = "Yosys 0.66\n-- Running command `log -nolog top.v:4: ERROR: example' --\n"
+        assert parse_build_log(log)["errors"] == 0
+
+    def test_restricted_fmax_does_not_replace_fmax(self) -> None:
+        timing = parse_build_log("Fmax : 150 MHz\nRestricted Fmax : 100 MHz\n")[
+            "timing"
+        ]
+        assert timing == {"fmax_mhz": 150.0, "restricted_fmax_mhz": 100.0}
+
     def test_tool_auto_detection(self) -> None:
         assert parse_build_log("Yosys 0.40\n")["tool"] == "yosys"
         assert parse_build_log("Info: Device: ice40\n")["tool"] == "nextpnr"
