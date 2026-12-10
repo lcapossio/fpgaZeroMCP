@@ -108,19 +108,27 @@ def test_listed_header_dir_stays_behind_later_source_dirs(
         },
         "config/defs.h\nsrc/top.v\nlib/other.v\n",
     )
-    cap: dict = {}
-    _fake_sby(monkeypatch, _SBY_PASS, cap)
-    formal_verify(project_dir=str(proj), top_module="top")
 
     def real(p) -> str:
         return os.path.normcase(os.path.realpath(p))
 
-    for line in cap["sby"].splitlines():
-        if line.startswith("read ") and line.split()[-1] == "top.v":
-            order = [real(w[2:]) for w in line.split() if w.startswith("-I")]
-            break
-    else:
-        raise AssertionError(cap["sby"])
+    order: list[str] = []
+
+    def during(cwd: Path) -> None:
+        # Resolved mid-run: a dir with whitespace is passed as an alias link
+        # relative to <workspace>/design/src, removed after the run.
+        sby = (cwd / "design.sby").read_text(encoding="utf-8")
+        for line in sby.splitlines():
+            if line.startswith("read ") and line.split()[-1] == "top.v":
+                order.extend(
+                    real(cwd / "design" / "src" / w[2:])
+                    for w in line.split()
+                    if w.startswith("-I")
+                )
+
+    _fake_sby(monkeypatch, _SBY_PASS, {}, during)
+    formal_verify(project_dir=str(proj), top_module="top")
+    assert order, "no read line for top.v"
     assert order.index(real(proj / "lib")) < order.index(real(proj / "config"))
 
 
@@ -440,9 +448,8 @@ def test_timeout_before_routing_keeps_the_previous_routed_output(
 ) -> None:
     def fake_run(cmd, **kwargs):
         if cmd[0] == "yosys":
-            script = Path(cmd[cmd.index("-s") + 1]).read_text(encoding="utf-8")
-            netlist = next(t for t in script.split() if t.endswith("netlist.json"))
-            Path(netlist).write_text("{}", encoding="utf-8")
+            # Not parsed from the script: a path with spaces is quoted there.
+            (scratch_dir / "netlist.json").write_text("{}", encoding="utf-8")
             time.sleep(2.2)  # synthesis uses up the whole budget
             return _Proc()
         raise AssertionError("nextpnr must not run")
