@@ -28,6 +28,12 @@ _XILINX_BIT_HEADER = bytes.fromhex("0009 0ff00ff00ff00ff000 0001 61")
 _ASCII_TEXT = re.compile(rb"[\t\r\n\x20-\x7e]+")
 _PACKING_REQUIRED = "Pack the routed nextpnr output into a programming bitstream first."
 _SNIFF_BYTES = 4096
+# First statement of an SVF file (after comments): ecppack --svf starts with
+# HDR/TRST/STATE/FREQUENCY-style commands.
+_SVF_START = re.compile(
+    rb"(?:(?:!|//)[^\n]*\n|\s)*(?:HDR|HIR|TDR|TIR|ENDDR|ENDIR|FREQUENCY|STATE|"
+    rb"TRST|SDR|SIR|RUNTEST)\b"
+)
 
 
 def _is_unpacked(head: bytes, target: str, prog: str) -> bool:
@@ -78,10 +84,15 @@ def program_fpga(
                 return err(INVALID_INPUT, "Invalid base64 in bitstream_b64.")
             if not data:
                 return err(INVALID_INPUT, "The programming bitstream is empty.")
-            if _is_unpacked(data[:_SNIFF_BYTES], target, prog):
+            # SVF is text by design; openFPGALoader picks the format from
+            # the file extension, so it needs a .svf name.
+            is_svf = prog != "iceprog" and bool(_SVF_START.match(data[:_SNIFF_BYTES]))
+            if not is_svf and _is_unpacked(data[:_SNIFF_BYTES], target, prog):
                 return err(INVALID_INPUT, _PACKING_REQUIRED)
             suffix = ".bin"
-            if target == "gowin":
+            if is_svf:
+                suffix = ".svf"
+            elif target == "gowin":
                 suffix = ".fs"
             elif target == "xilinx" and data.startswith(_XILINX_BIT_HEADER):
                 suffix = ".bit"

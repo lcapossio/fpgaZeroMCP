@@ -56,8 +56,22 @@ OUTPUT_EXT = {
 
 
 _RANDOM_SEED_ARGS = ("-r", "--randomize-seed")
-# nextpnr short options that take no value, so they can be grouped.
-_GROUPABLE_SHORT_FLAGS = frozenset("hvqrV")
+# nextpnr's short options (common/kernel/command.cc): flag-only ones can be
+# grouped ("-vr"); one that takes a value consumes the rest of the group
+# ("-lrun.log" is -l with value "run.log").
+_SHORT_FLAGS = frozenset("hvqfrV")
+_SHORT_WITH_VALUE = frozenset("lo")
+
+
+def _short_group_has_r(arg: str) -> bool:
+    if len(arg) < 2 or arg[0] != "-" or arg[1] == "-":
+        return False
+    for ch in arg[1:]:
+        if ch == "r":
+            return True
+        if ch not in _SHORT_FLAGS:
+            return False  # a value-taking option or an unknown one ends it
+    return False
 
 
 def has_nextpnr_seed_arg(args: list[str] | None) -> bool:
@@ -70,13 +84,7 @@ def has_nextpnr_seed_arg(args: list[str] | None) -> bool:
         arg == "--seed"
         or arg.startswith("--seed=")
         or arg in _RANDOM_SEED_ARGS
-        # A group of nextpnr's flag-only short options, e.g. "-vr".
-        or (
-            len(arg) > 2
-            and arg[0] == "-"
-            and "r" in arg[1:]
-            and set(arg[1:]) <= _GROUPABLE_SHORT_FLAGS
-        )
+        or _short_group_has_r(arg)  # e.g. "-vr", "-fr", "-rlrun.log"
         for arg in args or ()
     )
 
@@ -106,8 +114,11 @@ def _try_lock_file(fd: int) -> bool:
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
+    except BlockingIOError:
+        return False  # held by another build
+    # Any other OSError (EOPNOTSUPP, ENOLCK) means this filesystem can't
+    # lock at all; the caller decides, rather than waiting for a holder
+    # that does not exist.
     return True
 
 
@@ -155,15 +166,22 @@ def _work_dir_lock(work_dir: str, wait_s: float) -> Iterator[str | None]:
             yield f"Could not lock work_dir ({_WORK_DIR_LOCK_NAME}): {exc}"
             return
         try:
-            while not _try_lock_file(fd):
-                if time.monotonic() >= deadline:
-                    yield busy
-                    return
-                time.sleep(0.05)
+            file_locked = True
+            try:
+                while not _try_lock_file(fd):
+                    if time.monotonic() >= deadline:
+                        yield busy
+                        return
+                    time.sleep(0.05)
+            except OSError:
+                # No file locking on this filesystem: only builds in this
+                # server are serialized (by the thread lock).
+                file_locked = False
             try:
                 yield None
             finally:
-                _unlock_file(fd)
+                if file_locked:
+                    _unlock_file(fd)
         finally:
             os.close(fd)
     finally:
@@ -393,10 +411,10 @@ def place_and_route(
             # Waiting for the lock spends the same budget: the caller's
             # timeout (and close_timing's per-attempt budget) is total.
             remaining = vivado_deadline - time.monotonic()
-            if remaining < 1:
+            if remaining <= 0:
                 return {
                     "success": False,
-                    "error": f"The {timeout} s timeout expired waiting for work_dir.",
+                    "error": f"The {timeout} s timeout expired before Vivado started.",
                     "error_code": "timeout",
                 }
             result = vivado_place_and_route(
@@ -408,7 +426,7 @@ def place_and_route(
                 files=files,
                 project_dir=project_dir,
                 work_dir=work_dir,
-                timeout=int(remaining),
+                timeout=max(1, int(remaining)),
                 return_bitstream_b64=return_bitstream_b64,
                 synth_directive=synth_directive,
                 place_directive=place_directive,
@@ -571,13 +589,13 @@ def place_and_route(
             report(0.1, "reusing netlist from work_dir, skipping synthesis")
         else:
             remaining = deadline - _time.monotonic()
-            if remaining < 1:
+            if remaining <= 0:
                 return {
                     "success": False,
-                    "error": f"The {timeout} s timeout expired waiting for work_dir.",
+                    "error": f"The {timeout} s timeout expired before synthesis.",
                     "error_code": "timeout",
                 }
-            synth_timeout = int(min(max(timeout // 3, 30), remaining))
+            synth_timeout = max(1, int(min(max(timeout // 3, 30), remaining)))
             report(0.1, "running yosys synthesis")
             if use_persistent:
                 try:
@@ -680,19 +698,6 @@ def place_and_route(
         if extra_args:
             cmd.extend(extra_args)
 
-        # A routed file left by an earlier run in a reused work_dir must not
-        # pass for this run's output: nextpnr can exit 0 without writing one
-        # (e.g. --version or --help in nextpnr_args).
-        try:
-            Path(out_file).unlink(missing_ok=True)
-        except OSError as exc:
-            return {
-                "success": False,
-                "stage": "place_and_route",
-                "error": f"Could not remove the previous routed output: {exc}",
-                "error_code": "pnr_failed",
-            }
-
         pnr_timeout = deadline - _time.monotonic()
         if pnr_timeout <= 0:
             return {
@@ -704,6 +709,20 @@ def place_and_route(
                 "error_code": "timeout",
                 "synth_log": synth_stdout,
             }
+        # A routed file left by an earlier run in a reused work_dir must not
+        # pass for this run's output: nextpnr can exit 0 without writing one
+        # (e.g. --version or --help in nextpnr_args). Removed only once this
+        # run is sure to route, so a run that times out first leaves it.
+        try:
+            Path(out_file).unlink(missing_ok=True)
+        except OSError as exc:
+            return {
+                "success": False,
+                "stage": "place_and_route",
+                "error": f"Could not remove the previous routed output: {exc}",
+                "error_code": "pnr_failed",
+            }
+
         try:
             pnr = subprocess.run(
                 cmd,

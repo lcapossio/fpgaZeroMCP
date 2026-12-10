@@ -104,10 +104,11 @@ Intra Clock Table (`timing.clocks`, with a per-clock `max_freq_mhz`). One timed
 clock gives the attempt's `max_freq_mhz`; with several, the target counts as met
 when every clock reaches it, missed when none does, and unknown otherwise
 (`meets_target: None`, explained in `timing.target_note`). It is also unknown
-when the overall setup WNS is worse than every clock's own WNS: some path
-outside the per-clock tables (e.g. between clocks) fails, and per-clock fmax
-does not cover it. Summaries of a multi-clock attempt list each clock's fmax.
-A single literal XDC
+when a path the per-clock fmax does not cover fails: any negative setup slack
+in the Inter Clock Table or Other Path Groups Table (listed in
+`timing.failing_cross_paths`), or an overall setup WNS worse than every
+clock's own WNS. The target is compared with the unrounded fmax. Summaries of
+a multi-clock attempt list each clock's fmax. A single literal XDC
 clock period is only a fallback for logs without those tables. Worst negative
 slack ranks attempts that have no frequency, and negative hold slack is a timing
 failure at any frequency.

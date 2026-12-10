@@ -19,7 +19,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from stat import S_ISREG
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar
 from uuid import uuid4
 
 from fpgazero_mcp.paths import data_root
@@ -333,14 +333,25 @@ _terminate_tree = terminate_tree
 # its log: the build process inherits the descriptor, so the lock lasts as
 # long as the build (and any child still holding the log) runs, whichever
 # server started it. On Windows an open file cannot be deleted anyway.
-def _hold_log_lock(log_file: Any) -> None:
+def _hold_log_lock(log_file: Any) -> bool:
+    """Lock the log for the build's lifetime. False if it could not be."""
     if sys.platform != "win32":
         import fcntl
 
         try:
             fcntl.flock(log_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            pass  # e.g. a filesystem without flock: cleanup is then unguarded
+            return False  # e.g. no flock here, or a transient ENOLCK
+    return True
+
+
+def _nolock_marker(log_path: Path) -> Path:
+    """Marks a running build whose log is not locked (see _hold_log_lock).
+
+    Cleanup in any server would otherwise take a later successful lock on
+    such a log as proof that no build is writing it.
+    """
+    return log_path.with_suffix(".nolock")
 
 
 # Without a working lock, a log is taken as abandoned only once it has been
@@ -353,19 +364,30 @@ def _unlink_unless_locked(path: Path) -> bool:
     if sys.platform != "win32":
         import fcntl
 
+        marker = _nolock_marker(path)
         # Opened for writing: NFS emulates flock with POSIX record locks, and
-        # an exclusive one needs a descriptor open for writing.
-        with open(path, "r+b") as f:
+        # an exclusive one needs a descriptor open for writing. A read-only
+        # file is opened for reading (enough for local flock).
+        f: BinaryIO
+        try:
+            f = open(path, "r+b")
+        except PermissionError:
+            f = open(path, "rb")
+        with f:
+            unguarded = marker.exists()
             try:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
             except OSError:
-                # No flock here, so no build could have locked it either.
-                if time.time() - os.fstat(f.fileno()).st_mtime < _UNLOCKED_IDLE_S:
-                    return False
+                unguarded = True  # no flock here: no build could lock it either
+            if unguarded and (
+                time.time() - os.fstat(f.fileno()).st_mtime < _UNLOCKED_IDLE_S
+            ):
+                return False
             path.unlink()
-            return True
+        marker.unlink(missing_ok=True)
+        return True
     path.unlink()
     return True
 
@@ -428,7 +450,11 @@ class BuildManager:
 
             try:
                 with log_file:
-                    _hold_log_lock(log_file)
+                    if not _hold_log_lock(log_file):
+                        try:
+                            _nolock_marker(log_path).touch()
+                        except OSError:
+                            pass
                     proc = subprocess.Popen(
                         run_cmd,
                         stdin=subprocess.DEVNULL,
@@ -471,6 +497,7 @@ class BuildManager:
                     record.end_time = time.time()
                     record.returncode = proc.returncode
                 self._active_logs.discard(log_path)
+                _nolock_marker(log_path).unlink(missing_ok=True)
                 # Windows: free the Job Object. Anything the build left
                 # running is no longer ours to kill, so it is not killed.
                 release(proc)

@@ -237,7 +237,10 @@ def test_listed_header_does_not_shadow_a_sources_own_header(
     _fake_sby(monkeypatch, _SBY_PASS, cap)
     r = formal_verify(project_dir=str(proj), top_module="top")
     assert r["status"] == "PASS", r
-    assert "cfg.vh" not in cap["sby"].split("[files]")[1]
+    files = cap["sby"].split("[files]")[1].split()
+    # Staged (and compiled) from a subdirectory, never flat next to top.v.
+    assert "cfg.vh" not in files
+    assert "_fz_hdr0/cfg.vh" in files
 
     def real(p) -> str:
         return os.path.normcase(os.path.realpath(p))

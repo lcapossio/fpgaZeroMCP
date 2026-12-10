@@ -102,7 +102,8 @@ A PASS in a bounded mode reports `proved: false` and says so in `summary`, so a
 client does not mistake "no counterexample in 20 cycles" for a proof.
 
 Trace files (`.vcd`, `.yw` witnesses, and, for a run that did not pass, the
-`.aiw` witnesses the aiger engines write in `live` mode) are copied out of the temporary workspace into
+`.aiw` witnesses the aiger engines write in `live` mode; empty files are
+skipped) are copied out of the temporary workspace into
 the data root (`<data root>/formal/<id>/`) before it is deleted, so
 `counterexample_trace` and `traces` are absolute paths that stay valid.
 
@@ -116,16 +117,24 @@ Each source searches **its own folder first**, then the shared list (explicit
 `include_dirs`, filelist `+incdir+`, the project root, the other source
 folders). Without that, flattening would let a header in a shared include
 directory shadow a same-named header beside the source that includes it.
-A header listed in a filelist (`.vh`, `.svh`, `.h`, `.inc`) is not staged with
-the sources, where Yosys would find it before any `-I`; its folder joins the
-end of the shared list instead.
+Every listed file is compiled, in the listed order, including a header listed
+in a filelist (`.vh`, `.svh`, `.h`, `.inc`), which may define macros later
+files use. Such a header is staged in a subfolder of its own rather than next
+to the sources, where Yosys would find it before any `-I` when another source
+includes a same-named header; its original folder joins the end of the shared
+list.
+
+Sources are staged flat, and Yosys expands file names as glob patterns, so a
+name like `core[^a].v` that would also match another staged source
+(`coreb.v`) is refused. So is any path using a POSIX bracket expression
+(`[[:digit:]]`), whose matches can't be checked.
 
 A Yosys script can't hold an `-I` path with whitespace (or `;`, `#`, `"`):
 Yosys splits on whitespace and keeps quotes in an option's value. Such a
 directory is linked into the workspace under a plain name (a directory
 junction on Windows, a symlink elsewhere) and passed relative to the folder
 sby runs Yosys in. The links are removed, never followed, before the workspace
-is deleted. If no link can be made, the call fails with `invalid_input` before
+is deleted (VHDL needs none: GHDL takes no include directories). If no link can be made, the call fails with `invalid_input` before
 sby runs: leaving the directory out could let a lower-priority header of the
 same name change the verdict.
 

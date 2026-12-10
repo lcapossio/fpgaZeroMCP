@@ -93,6 +93,7 @@ tests/
   test_review_fixes.py       Regressions from the v0.8 pre-merge review
   test_round4_*.py           Regressions from the final pre-merge review round
                              (formal/sources, pnr/program, proctree, the rest)
+  test_round6_review.py      Regressions from the review of those fixes
   fixtures/logs/             Real tool output (hostnames and paths scrubbed)
 ```
 

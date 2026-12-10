@@ -77,7 +77,7 @@ Use `list_boards` to see all presets. When a board has a `clock_mhz`, the timing
 | `package` | string | `""` | Package (not needed for nexus/gowin or with `board`) |
 | `constraints` | string | `""` | Pin constraints text. If empty, auto-detected from `project_dir`. |
 | `board` | string | `null` | Board preset (e.g. `"icebreaker"`) |
-| `nextpnr_args` | array | `null` | Extra nextpnr arguments (e.g. `["--seed", "42"]`). `--seed`, `-r` (also inside a group such as `-vr`) and `--randomize-seed` are refused when `seed` is also given (with `-r` nextpnr draws its own seed, so the reported one would be wrong). |
+| `nextpnr_args` | array | `null` | Extra nextpnr arguments (e.g. `["--seed", "42"]`). `--seed`, `-r` (also inside a short-option group such as `-vr` or `-fr`) and `--randomize-seed` are refused when `seed` is also given (with `-r` nextpnr draws its own seed, so the reported one would be wrong). |
 | `work_dir` | string | `null` | Persistent working directory (see below) |
 | `timeout` | integer | `300` | Total timeout in seconds (clamped to 1-3600) |
 | `backend` | string | `"yosys"` | `yosys` or `litex` |
@@ -175,6 +175,9 @@ for the directory counts against the build's `timeout`: a build that waits
 its whole `timeout` fails with `error_code: "timeout"`, and one that gets the
 lock later has only the remaining time to run. If the lock file cannot be
 created at all, the build fails with a `timeout` error that names the cause.
+On a filesystem without file locking, only builds within one server process
+are serialized. A previous routed file is removed only once this run is about
+to route, so a run that times out earlier leaves it in place.
 Use a separate `work_dir` per concurrent build.
 
 `reuse_netlist=True` skips synthesis only when the recorded fingerprint still

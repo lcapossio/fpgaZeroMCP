@@ -290,8 +290,19 @@ else:
 
         # Every group a descendant was seen in. A descendant can fork into
         # its own group and exit during the grace period; its group (and the
-        # survivors in it) must still be found and killed.
+        # survivors in it) must still be found and killed. A group ID can only
+        # be reused once the group is empty, so a group is forgotten as soon
+        # as it is seen empty (or owned by someone else): it is polled every
+        # 50 ms, and reuse within that window would need the PID space to
+        # wrap around.
         known_groups: set[int] = {leader}
+
+        def prune_groups() -> None:
+            for g in list(known_groups):
+                try:
+                    os.killpg(g, 0)
+                except (ProcessLookupError, PermissionError):
+                    known_groups.discard(g)
 
         def signal_all(targets: dict[int, int], sig: int) -> None:
             groups = known_groups | {g for p, g in targets.items() if g == p}
@@ -308,12 +319,9 @@ else:
 
         def alive(targets: dict[int, int]) -> bool:
             proc.poll()  # reap the leader so it doesn't linger as a zombie
-            for g in known_groups - own:
-                try:
-                    os.killpg(g, 0)
-                    return True
-                except (ProcessLookupError, PermissionError):
-                    pass
+            prune_groups()
+            if known_groups - own:
+                return True
             for p in targets:
                 try:
                     os.kill(p, 0)
@@ -339,6 +347,7 @@ else:
         else:
             # Re-snapshot for children started during the grace period; keep a
             # first-pass pid only if it still has the same group (not reused).
+            prune_groups()
             table = _ps_table() or {}
             late = {p: g for p, g in _tree(leader, table).items() if p not in own}
             # Members of any group seen earlier, even if no longer linked to
@@ -375,10 +384,14 @@ def terminate_tree(proc: subprocess.Popen) -> None:
         # started before attach() put the launcher in the job. The job then
         # catches the rest, including descendants whose parent already exited.
         if proc.poll() is None:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-            )
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=_GRACE_S,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass  # e.g. blocked by application control: the job still runs
         if isinstance(job, _Job):
             _terminate_job(job.handle)
         try:

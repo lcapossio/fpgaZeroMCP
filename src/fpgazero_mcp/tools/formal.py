@@ -34,6 +34,7 @@ from fpgazero_mcp.tools.errors import (
 from fpgazero_mcp.tools import proctree
 from fpgazero_mcp.tools.progress import make_reporter
 from fpgazero_mcp.tools.sources import (
+    glob_syntax_error,
     resolve_source_inputs,
     validate_top_module,
 )
@@ -90,6 +91,7 @@ def _sby_script(
     include_dirs: list[str] | None = None,
     defines: list[str] | None = None,
     source_include_dirs: list[list[str]] | None = None,
+    staged_names: list[str] | None = None,
 ) -> str:
     """Build the [script] section body.
 
@@ -103,7 +105,7 @@ def _sby_script(
     be shadowed by a same-named header in a shared include directory (Yosys
     takes the first -I directory that has the file).
     """
-    names = [os.path.basename(p) for p in src_paths]
+    names = staged_names or [os.path.basename(p) for p in src_paths]
     if language == "vhdl":
         # ghdl-yosys-plugin; entity names are lowercased on import.
         files = " ".join(names)
@@ -143,6 +145,8 @@ def _sby_script(
 # workspace under a plain name instead, and passed relative to the directory
 # sby runs Yosys in, <workspace>/design/src.
 _ALIAS_PREFIX = "_fz_inc"
+# Listed headers are staged one per subdirectory under this prefix.
+_HEADER_PREFIX = "_fz_hdr"
 
 
 def _alias_dir(tmpdir: str, target: str, cleanup: ExitStack) -> str | None:
@@ -260,7 +264,14 @@ def _keep_traces(tmpdir: str, parsed: dict) -> None:
     exts = ["*.vcd", "*.yw"]
     if parsed.get("status") != "PASS":
         exts.append("*.aiw")
-    found = sorted(p for ext in exts for p in workdir.glob(f"engine_*/**/{ext}"))
+    # An empty file is not a trace (sby creates the .aiw even when the
+    # engine fails before writing anything).
+    found = sorted(
+        p
+        for ext in exts
+        for p in workdir.glob(f"engine_*/**/{ext}")
+        if p.is_file() and p.stat().st_size > 0
+    )
     if not found:
         return
     keep = data_root() / "formal" / uuid4().hex[:12]
@@ -352,27 +363,33 @@ def formal_verify(
         )
         if src_err:
             return err(INVALID_INPUT, src_err)
-        # Headers are not compiled on their own: a filelist that lists one
-        # only says where it lives. Staging it flat would put it in Yosys's
-        # working directory, ahead of every -I, where it would shadow a
-        # source's own same-named header. Search its directory instead.
+        # Every listed file is compiled, in the listed order (a header may
+        # define macros later files use). A listed header is staged in a
+        # subdirectory of its own, not flat: in Yosys's working directory it
+        # would come ahead of every -I and shadow a source's own same-named
+        # header. Its original directory is searched as an include dir, so
+        # sources that include it still find it.
+        src_paths = list(sources.paths)
         listed_header_dirs = list(
             dict.fromkeys(
                 os.path.abspath(os.path.dirname(p))
-                for p in sources.paths
+                for p in src_paths
                 if p.lower().endswith(_HEADER_EXTS)
             )
         )
-        src_paths = [p for p in sources.paths if not p.lower().endswith(_HEADER_EXTS)]
 
         # sby copies [files] entries into its own workdir, so every source has to
-        # be reachable by basename from the task file's directory. project_dir
-        # sources live elsewhere, so stage a flat copy.
+        # be reachable from the task file's directory. project_dir sources
+        # live elsewhere, so stage copies: sources flat, headers one per
+        # subdirectory.
         staged: list[str] = []
+        files_lines: list[str] = []
         seen: set[str] = set()
+        header_index = 0
         for path in src_paths:
             name = os.path.basename(path)
-            if name in seen:
+            is_header = name.lower().endswith(_HEADER_EXTS)
+            if not is_header and name in seen:
                 return err(
                     INVALID_INPUT,
                     f"Duplicate source basename '{name}'. sby stages sources by "
@@ -386,22 +403,36 @@ def formal_verify(
                     f"Source file name '{name}' can't be staged for sby: names "
                     "must not contain whitespace or start with '#' or '['.",
                 )
-            seen.add(name)
-            dest = os.path.join(tmpdir, name)
+            if is_header:
+                rel = f"{_HEADER_PREFIX}{header_index}/{name}"
+                header_index += 1
+                files_lines.append(f"{rel} {rel}")  # sby: <dest> <source>
+            else:
+                seen.add(name)
+                rel = name
+                files_lines.append(name)
+            dest = os.path.join(tmpdir, *rel.split("/"))
             if os.path.abspath(dest) != os.path.abspath(path):
                 try:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
                     Path(dest).write_bytes(Path(path).read_bytes())
                 except OSError as exc:
                     return err(INTERNAL_ERROR, f"Could not stage '{path}': {exc}")
-            staged.append(name)
+            staged.append(rel)
 
         # Flattening puts every source in one directory, where Yosys expands
         # file names as glob patterns: 'core[0].v' would read a staged
-        # 'core0.v' instead.
-        for name in staged:
+        # 'core0.v' instead. Checked on the staged names, which are what
+        # Yosys reads.
+        flat = [n for n in staged if "/" not in n]
+        for name in flat:
             if any(c in name for c in "*?["):
+                unsupported = glob_syntax_error(name)
+                if unsupported:
+                    return err(INVALID_INPUT, unsupported)
+                pattern = name.replace("[^", "[!")
                 clash = [
-                    o for o in staged if o != name and fnmatch.fnmatchcase(o, name)
+                    o for o in flat if o != name and fnmatch.fnmatchcase(o, pattern)
                 ]
                 if clash:
                     return err(
@@ -438,6 +469,8 @@ def formal_verify(
 
         def script_dirs(dirs: list[str]) -> list[str]:
             out: list[str] = []
+            if language == "vhdl":
+                return out  # the GHDL command takes no include directories
             for d in dirs:
                 if not _UNSAFE_SCRIPT_ARG.search(d):
                     out.append(d)
@@ -462,10 +495,13 @@ def formal_verify(
                 script_dirs(inc_dirs),
                 [*sources.defines, *(defines or [])],
                 [script_dirs(own) for own in own_dirs],
+                staged,
             )
         except ValueError as exc:
             return err(INVALID_INPUT, str(exc))
-        config = _sby_config(script, staged, mode, depth, ENGINES[engine], multiclock)
+        config = _sby_config(
+            script, files_lines, mode, depth, ENGINES[engine], multiclock
+        )
         sby_file = os.path.join(tmpdir, "design.sby")
         Path(sby_file).write_text(config, encoding="utf-8")
 

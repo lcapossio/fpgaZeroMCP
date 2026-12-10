@@ -91,6 +91,21 @@ def validate_project_dir(project_dir: str) -> str | None:
 # file names is checked separately by yosys_glob_conflict.
 _FILENAME_SCRIPT_CHARS = frozenset(';{}$"`')
 _GLOB_CHARS = re.compile(r"[*?[]")
+# Bracket-expression forms glob(3) understands and Python's glob does not
+# ([[:digit:]], [[=a=]], [[.hyphen.]]). A name using one cannot be checked
+# for what Yosys would read, so it is refused.
+_POSIX_BRACKET_FORMS = re.compile(r"\[[^\]/]*\[[:=.]")
+
+
+def glob_syntax_error(path: str) -> str | None:
+    """An error if path uses glob syntax the conflict check cannot evaluate."""
+    if _POSIX_BRACKET_FORMS.search(path):
+        return (
+            f"Source path '{path}' contains a POSIX bracket expression such as "
+            "'[[:digit:]]', which Yosys expands as a glob pattern. Rename the "
+            "file or directory."
+        )
+    return None
 
 
 def validate_filename(fname: str) -> str | None:
@@ -124,6 +139,9 @@ def yosys_glob_conflict(paths: list[str]) -> str | None:
     for path in paths:
         if not _GLOB_CHARS.search(path):
             continue
+        unsupported = glob_syntax_error(path)
+        if unsupported:
+            return unsupported
         own = os.path.normcase(os.path.abspath(path))
         # glob(3) also negates a set with '[^'; Python's glob only knows '[!'.
         pattern = path.replace("[^", "[!")

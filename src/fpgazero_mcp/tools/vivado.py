@@ -236,7 +236,14 @@ def _report_table(log: str, title: str) -> list[dict[str, str]]:
     # only the header is expected within the first few lines.
     lines = log[start:].splitlines()[1:]
     for i, line in enumerate(lines[: min(12, len(lines) - 1)]):
-        if line.startswith("Clock ") and lines[i + 1].lstrip().startswith("-----"):
+        # The header is the first text line directly above a dashed rule
+        # ("Clock ...", "From Clock ...", "Path Group ..."); the title's own
+        # underline and the section rules start with '|' or '-'.
+        if (
+            line.strip()
+            and not line.lstrip().startswith(("|", "-"))
+            and lines[i + 1].lstrip().startswith("-----")
+        ):
             header, rule, body = line, lines[i + 1], lines[i + 2 :]
             break
     else:
@@ -300,6 +307,40 @@ def _parse_clock_tables(log: str) -> dict[str, dict]:
     return clocks
 
 
+def _exact_fmax(clock: dict) -> float | None:
+    """A clock's fmax before rounding, so a target is compared exactly."""
+    period, wns = clock.get("period_ns"), clock.get("wns_ns")
+    if period and wns is not None and period > wns:
+        return 1000.0 / (period - wns)
+    return clock.get("max_freq_mhz")
+
+
+def _failing_cross_paths(log: str) -> list[str]:
+    """Inter-clock and other path groups with negative setup slack.
+
+    Per-clock fmax only covers paths within one clock. Paths between clocks
+    and other path groups (e.g. set_max_delay groups) have fixed
+    requirements that do not scale with a clock, so any failure there makes
+    a per-clock verdict untrustworthy.
+    """
+    failing: list[str] = []
+    for title in ("Inter Clock Table", "Other Path Groups Table"):
+        for row in _report_table(log, title):
+            wns = _float_or_none(row.get("WNS(ns)"))
+            if wns is not None and wns < 0:
+                label = " -> ".join(
+                    v
+                    for v in (
+                        row.get("Path Group"),
+                        row.get("From Clock"),
+                        row.get("To Clock"),
+                    )
+                    if v
+                )
+                failing.append(f"{label} ({wns} ns)")
+    return failing
+
+
 def evaluate_target(timing: dict, target_mhz: float) -> None:
     """Set timing["meets_target"]: True, False, or None when unknowable.
 
@@ -314,9 +355,14 @@ def evaluate_target(timing: dict, target_mhz: float) -> None:
         return
     clocks = timing.get("clocks") or {}
     fmax = timing.get("max_freq_mhz")
-    per_clock = [
-        c["max_freq_mhz"] for c in clocks.values() if c.get("max_freq_mhz") is not None
-    ]
+    timed = [c for c in clocks.values() if c.get("max_freq_mhz") is not None]
+    per_clock = [f for f in (_exact_fmax(c) for c in timed) if f is not None]
+    if fmax is not None:
+        # Compare unrounded: 49.9975 MHz rounds to 50.0 but misses 50 MHz.
+        if len(timed) == 1:
+            fmax = _exact_fmax(timed[0])
+        elif not clocks:
+            fmax = _exact_fmax(timing)
     verdict: bool | None
     note = ""
     if fmax is not None:
@@ -339,7 +385,15 @@ def evaluate_target(timing: dict, target_mhz: float) -> None:
     # per-clock "met" cannot be trusted.
     wns = timing.get("wns_ns")
     intra = [c["wns_ns"] for c in clocks.values() if "wns_ns" in c]
-    if verdict and clocks and wns is not None and wns < 0:
+    cross = timing.get("failing_cross_paths") or []
+    if verdict and cross:
+        verdict = None
+        note = (
+            "setup fails between clocks or in another path group ("
+            + ", ".join(cross[:3])
+            + "); per-clock fmax does not cover those paths"
+        )
+    elif verdict and clocks and wns is not None and wns < 0:
         if not intra or wns < min(intra) - 1e-6:
             verdict = None
             note = (
@@ -376,6 +430,9 @@ def _parse_timing(log: str, clock_period_ns: float | None) -> dict:
     clocks = _parse_clock_tables(log)
     if clocks:
         timing["clocks"] = clocks
+    cross = _failing_cross_paths(log)
+    if cross:
+        timing["failing_cross_paths"] = cross
     timed = [c for c in clocks.values() if "max_freq_mhz" in c]
     if wns is not None:
         timing["meets_timing"] = wns >= 0 and timing.get("whs_ns", 0) >= 0
