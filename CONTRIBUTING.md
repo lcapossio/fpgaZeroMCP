@@ -53,7 +53,9 @@ pytest tests/ -v
 
 ```
 src/fpgazero_mcp/      The one installed package — nothing else goes on sys.path
-  server.py            MCP server entry point — tool definitions + dispatch
+  server.py            MCP server entry point — lists and dispatches the tool specs
+  toolspecs/           One module per area: each MCP tool's schema, argument
+                       binding and (lazily loaded) implementation
   mcp_lite.py          Minimal stdio JSON-RPC MCP implementation
   tools/
     sources.py         Shared source resolution, path validation, Yosys read cmds
@@ -85,6 +87,7 @@ tests/
   test_integration_tools.py  Integration tests (require EDA tools on PATH)
   test_registry_basic.py     Registry load/list/get/generate tests
   test_server_dispatch.py    MCP dispatch tests
+  test_toolspecs.py          Every tool's schema agrees with its binding and implementation
   test_github_import.py      GitHub import license/path tests
   test_formal.py             Formal verification: sby log parsing + .sby generation
   test_timing_closure.py     Timing-closure sweep: attempt planning, best-of-N, reuse
@@ -106,16 +109,24 @@ paths and hostnames before committing it.
 
 1. Find the Yosys command name — e.g. `synth_ecp5`, `synth_nexus`
 2. Add it to `SYNTH_CMDS` in [synthesize.py](src/fpgazero_mcp/tools/synthesize.py)
-3. Add it to the `enum` in the `synthesize` tool schema in [server.py](src/fpgazero_mcp/server.py)
+3. Add it to the `enum` in the `synthesize` tool schema in [toolspecs/synthesize.py](src/fpgazero_mcp/toolspecs/synthesize.py)
 4. Add a row to the synthesis targets table in [README.md](README.md)
 
 ### Adding a new MCP tool
 
 1. Implement the logic in `src/fpgazero_mcp/tools/` or `src/fpgazero_mcp/registry/`
-2. Add a `types.Tool(...)` entry in `handle_list_tools()` in [server.py](src/fpgazero_mcp/server.py)
-3. Add a `case "tool_name":` in `handle_call_tool()` in [server.py](src/fpgazero_mcp/server.py)
-4. Add documentation in `src/fpgazero_mcp/tools/<name>.md`
-5. Add tests in `tests/`
+2. Add a `ToolSpec` to the `SPECS` list of its area's module in
+   [toolspecs/](src/fpgazero_mcp/toolspecs/) (or a new module, listed in
+   `_MODULES` in `toolspecs/__init__.py`). It holds the schema, a `load`
+   that finds the implementation (`impl("module", "function")`, imported on
+   first call), and a `bind` mapping the call's arguments to its keyword
+   arguments: required ones as `a["name"]`, optional ones as
+   `a.get("name", default)` with the schema's default. `server.py` needs no
+   change.
+3. Add documentation in `src/fpgazero_mcp/tools/<name>.md`
+4. Add tests in `tests/`. `test_toolspecs.py` already checks every spec:
+   each property reaches the implementation, schema defaults match the
+   binding, and the bound arguments fit the implementation's signature.
 
 ### Pull request checklist
 
